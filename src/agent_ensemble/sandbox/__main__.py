@@ -22,7 +22,8 @@ def main() -> None:
     hosts = [h.strip() for h in os.environ.get("ENS_LISTEN", HOST).split(",") if h.strip()] or [HOST]
     harness = DockerHarness(os.environ.get("ENS_HARNESS_IMAGE", IMAGE), os.environ.get("ENS_HARNESS_NETWORK", NETWORK),
                             scope=os.environ.get("ENS_HARNESS_SCOPE", "1"))
-    app = make_app(DockerProvider(), token, home / "commands.jsonl", harness)
+    oauth = os.environ.get("ENS_OAUTH_TOKEN_FILE")
+    app = make_app(DockerProvider(), token, home / "commands.jsonl", harness, Path(oauth) if oauth else None)
     web.run_app(app, host=hosts, port=port,
                 print=lambda _: print(f"沙箱服务已启动：{'、'.join(hosts)} 端口 {port}"))
 

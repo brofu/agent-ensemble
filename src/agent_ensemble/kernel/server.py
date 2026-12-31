@@ -97,6 +97,20 @@ def _task(request: web.Request, task_id: int) -> web.Response:
     return web.json_response(_view(request, request.app[KERNEL].task(task_id)))
 
 
+@routes.get("/v1/usage")
+@routes.post("/v1/usage")
+async def usage(request: web.Request) -> web.Response:
+    """订阅模式的账号用量刹车。POST 重新起算（ens up 时）。"""
+    dispatcher = request.app.get(run_api.DISPATCHER)
+    if not dispatcher or not dispatcher.config.subscription:
+        raise Conflict("不是订阅模式")
+    limit = (await _body(request, {"max_usage"}))["max_usage"] if request.method == "POST" else None
+    try:
+        return web.json_response(await dispatcher.proxy.usage(limit))
+    except ServiceError as e:
+        return web.json_response({"error": f"读不到订阅用量（{e}）"}, status=503)
+
+
 @routes.get("/v1/tasks")
 async def list_tasks(request: web.Request) -> web.Response:
     return web.json_response([_view(request, t) for t in request.app[KERNEL].tasks()])

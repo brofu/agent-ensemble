@@ -5,6 +5,7 @@ key 由内核算出，不入库；日志和错误信息里只有服务名和状�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -45,6 +46,9 @@ class Proxy:
                     method, self.url + path, headers={"Authorization": f"Bearer {token}"}, json=body,
                     params=params, allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=self.timeout)) as r:
+                if r.status == 503 and r.status not in ok:  # 订阅网关的暂停要让人看到原因
+                    with contextlib.suppress(ValueError, KeyError, TypeError):
+                        raise ServiceError(str(json.loads(await r.read())["paused"]))
                 if r.status not in ok:
                     raise ServiceError(f"LLM Proxy返回 {r.status}")
                 return r.status, json.loads(await r.read())
@@ -76,6 +80,12 @@ class Proxy:
             return round(float(body["info"]["spend"]) * 1_000_000)
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ServiceError("LLM Proxy返回的花费读不懂") from None
+
+    async def usage(self, max_usage: float | None = None) -> dict[str, Any]:
+        """订阅网关的用量刹车状态；给了 max_usage 就按它重新起算。"""
+        if max_usage is None:
+            return (await self._call("GET", "/usage"))[1]
+        return (await self._call("POST", "/usage/reset", body={"max_usage": max_usage}))[1]
 
     async def check_models(self, models: Iterable[str]) -> None:
         """型号必须存在且有价格；价格缺失时花费记为 0，额度形同虚设。"""

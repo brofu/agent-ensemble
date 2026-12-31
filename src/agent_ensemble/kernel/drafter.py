@@ -1,10 +1,18 @@
-"""契约起草（ens draft）：一次普通的模型调用，经 LLM Proxy，用任务自己的 key。不开沙箱和 harness。"""
+"""契约起草（ens draft）：一次普通的模型调用，经 LLM Proxy，用任务自己的 key。不开沙箱和 harness。
+
+订阅模式下登录凭证只能由官方 CLI 使用，改为开一个只有 contract 工具的一次性 harness 容器，
+提示词、校验、改一次、保存的规则相同。
+"""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from typing import Any
 
@@ -19,6 +27,7 @@ from .states import State
 log = logging.getLogger(__name__)
 
 CALL_TIMEOUT = 300
+POLL = 1  # 订阅模式下多久看一次起草容器还在不在
 ATTEMPTS = 2  # 格式不合格时让模型改一次
 MAX_QUESTIONS = 5
 BUDGET = re.compile(r"budget_exceeded|budget has been exceeded|ExceededBudget", re.IGNORECASE)
@@ -81,6 +90,10 @@ class DraftFailed(Exception):
     """没有起草成，任务和契约都没变。消息给人看。"""
 
 
+BROKE = ("任务额度已用完，无法起草。可以用 ens contract --set 手写契约；"
+         "执行也要花钱，额度不够时请用更高的预算新建任务")
+
+
 def _parse(value: Any) -> tuple[dict[str, Any], list[str]]:
     """把工具参数分成契约和问题，契约不合格时抛 InvalidContract。"""
     questions: Any = []
@@ -95,6 +108,41 @@ def _parse(value: Any) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(questions, list):
         questions = []
     return value, [q for q in questions if isinstance(q, str) and q.strip()][:MAX_QUESTIONS]
+
+
+class Inbox:
+    """收起草容器交来的稿。"""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+        self.result: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    def receive(self, value: Any) -> dict[str, str]:
+        """value 为 None 表示模型没调用工具。返回 {"retry": 原因} 表示再改一次。"""
+        if self.result.done():
+            return {}
+        self.attempts += 1
+        try:
+            if value is None:
+                raise contracts.InvalidContract("没有调用 contract 工具")
+            self.result.set_result(_parse(value))
+        except contracts.InvalidContract as e:
+            if self.attempts < ATTEMPTS:
+                return {"retry": f"契约不合格：{e}。请改正后重新调用 contract 工具，提交完整的契约。"}
+            self.result.set_exception(DraftFailed(f"模型两次给出的契约都不合格，没有保存：{str(e)[:500]}"))
+        return {}
+
+    def fail(self, reason: str, detail: str) -> None:
+        """容器报告的失败。细节可能带着回复内容，不给人看。"""
+        if self.result.done():
+            return
+        if reason == "budget_exhausted":
+            message = BROKE
+        elif reason == "model_refused":
+            message = "模型拒绝起草（refusal），没有保存。请检查目标和意见的内容"
+        else:
+            message = f"没有起草成（{reason[:40]}），任务没有变化。用 ens status 看订阅用量后重试"
+        self.result.set_exception(DraftFailed(message))
 
 
 class Drafter:
@@ -120,7 +168,8 @@ class Drafter:
             await self.d.proxy.check_models([model])
             try:
                 await self.d.proxy.enable(task, (model,), CALL_TIMEOUT * ATTEMPTS + 60)
-                contract, questions = await self._ask(task, model, feedback)
+                ask = self._ask_in_harness if self.d.config.subscription else self._ask
+                contract, questions = await ask(task, model, feedback)
             finally:
                 await self._disable(task)
             self.kernel.set_contract(task_id, contract, drafted_from=version, model=model)
@@ -140,7 +189,7 @@ class Drafter:
             log.warning("任务 %s 起草后停用 key 失败，稍后重试：%s", task["id"], e)
             self.d.stale.add(task["id"])
 
-    async def _ask(self, task: dict[str, Any], model: str, feedback: str) -> tuple[dict, list[str]]:
+    def _data(self, task: dict[str, Any], feedback: str) -> str:
         profile = PROFILES[task["profile"]]
         data = {
             "目标": self.kernel.task(task["id"])["events"][0]["data"].get("goal", task["contract"]["goal"]),
@@ -149,7 +198,46 @@ class Drafter:
             "当前契约": task["contract"],
             "人的意见": feedback,
         }
-        messages: list[dict] = [{"role": "user", "content": json.dumps(data, ensure_ascii=False, indent=1)}]
+        return json.dumps(data, ensure_ascii=False, indent=1)
+
+    async def _ask_in_harness(self, task: dict[str, Any], model: str, feedback: str) -> tuple[dict, list[str]]:
+        d = self.d
+        name, token = f"draft-{self.kernel.instance}-{task['id']}", secrets.token_urlsafe(32)
+        digest, inbox = hashlib.sha256(token.encode()).digest(), Inbox()
+        d.drafts[digest] = inbox
+        lifetime, id = CALL_TIMEOUT * ATTEMPTS, ""
+        packet = {
+            "run_id": name, "lead_model": model, "max_output_tokens": PROFILES[task["profile"]].max_output_tokens,
+            "draft": {"system": PROMPT, "input": self._data(task, feedback),
+                      "description": TOOL["description"], "schema": TOOL["input_schema"]},
+            "model": {"url": d.config.harness_model_url, "key": d.proxy.key(task["id"])},
+            "kernel": {"url": d.config.harness_kernel_url, "token": token}}
+        try:
+            id = (await d.call("sandbox", "POST", "/v1/harnesses", timeout=d.config.create_timeout,
+                               body={"run_id": name, "packet": packet, "max_lifetime_s": lifetime}))["id"]
+            deadline = time.monotonic() + lifetime
+            while not inbox.result.done():
+                if time.monotonic() > deadline:
+                    raise DraftFailed(f"起草超时（{lifetime} 秒），没有保存")
+                await asyncio.wait({inbox.result}, timeout=POLL)
+                if inbox.result.done():
+                    break
+                found = await d.call("sandbox", "GET", "/v1/harnesses")
+                if not any(h["id"] == id and h["status"] != "exited" for h in found) and not inbox.result.done():
+                    raise DraftFailed("起草程序异常退出，没有保存，请重试")
+            return inbox.result.result()
+        finally:
+            del d.drafts[digest]
+            if inbox.result.done():
+                inbox.result.exception()  # 取过了，免得 asyncio 报警
+            # 删不掉的由调度器稍后清（见 _sweep）；创建请求超时时不知道 id，也靠它
+            if id:
+                with contextlib.suppress(ServiceError):
+                    await d.call("sandbox", "DELETE", f"/v1/harnesses/{id}", timeout=d.config.delete_timeout)
+
+    async def _ask(self, task: dict[str, Any], model: str, feedback: str) -> tuple[dict, list[str]]:
+        profile = PROFILES[task["profile"]]
+        messages: list[dict] = [{"role": "user", "content": self._data(task, feedback)}]
         for attempt in range(1, ATTEMPTS + 1):
             # 不传 thinking；当前型号强制调用工具会返回 400，所以用 auto
             reply = await self._call(task, {
@@ -194,6 +282,5 @@ class Drafter:
         except (aiohttp.ClientError, ValueError) as e:
             raise ServiceError(f"连不上LLM Proxy（{type(e).__name__}）") from None
         if status in (400, 422, 429) and BUDGET.search(text):
-            raise DraftFailed("任务额度已用完，无法起草。可以用 ens contract --set 手写契约；"
-                              "执行也要花钱，额度不够时请用更高的预算新建任务")
+            raise DraftFailed(BROKE)
         raise ServiceError(f"LLM Proxy返回 {status}")

@@ -64,8 +64,9 @@ def _skipped_header(skipped: list[str]) -> str:
 
 class Service:
     def __init__(self, provider: SandboxProvider, admin_token: str, log_path: Path,
-                 harness: DockerHarness | None = None) -> None:
+                 harness: DockerHarness | None = None, oauth_file: Path | None = None) -> None:
         self.provider = provider
+        self.oauth_file = oauth_file
         self.harness = harness
         self.admin = hashlib.sha256(admin_token.encode()).digest()
         self.log_path = log_path
@@ -209,6 +210,14 @@ class Service:
             raise ValueError("packet 必须是对象")
         if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or not 0 < lifetime <= 31536000:
             raise ValueError("max_lifetime_s 必须大于 0 且不超过一年")
+        if self.oauth_file:  # 订阅模式：凭证只经这里进 harness 的标准输入，内核拿不到
+            try:
+                token = self.oauth_file.read_text().strip()
+            except OSError:
+                token = ""
+            if not token or not isinstance(packet.get("model"), dict):
+                raise PlatformError("读不到订阅凭证，或运行包缺少 model")
+            packet = {**packet, "model": {**packet["model"], "oauth": token}}
         data = json.dumps(packet, ensure_ascii=False).encode()
         return web.json_response({"id": await self.harness.create(run_id, data, lifetime)})
 
@@ -362,9 +371,9 @@ SERVICE = web.AppKey("service", Service)
 
 
 def make_app(provider: SandboxProvider, admin_token: str, log_path: Path,
-             harness: DockerHarness | None = None) -> web.Application:
+             harness: DockerHarness | None = None, oauth_file: Path | None = None) -> web.Application:
     """harness 为 None 时不提供 harness 接口。"""
-    s = Service(provider, admin_token, log_path, harness)
+    s = Service(provider, admin_token, log_path, harness, oauth_file)
     app = web.Application(middlewares=[errors])
     app[SERVICE] = s
     one = "/v1/sandboxes/{id}"

@@ -84,6 +84,19 @@ def _texts(value: Any, name: str) -> list[str]:
     return value
 
 
+@routes.post(PREFIX + "draft")
+async def draft(request: web.Request) -> web.Response:
+    """订阅模式起草用的 harness 交稿。它没有 Run，用单独的凭证。"""
+    inbox = request.app[DISPATCHER].drafts.get(hashlib.sha256(bearer(request)).digest())
+    if inbox is None:
+        return unauthorized()
+    try:
+        value = (await json_body(request, {"input"}))["input"]
+    except (ValueError, TypeError) as e:
+        return error(400, "bad_request", str(e))
+    return web.json_response(inbox.receive(value))
+
+
 @routes.post(PREFIX + "ask")
 @run_only
 async def ask(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
@@ -122,7 +135,18 @@ async def answer(request: web.Request, dispatcher: Dispatcher, live: Live) -> we
         await asyncio.sleep(0.1)
 
 
+def _draft_or_run(handler):
+    async def wrapped(request: web.Request) -> web.StreamResponse:
+        if inbox := request.app[DISPATCHER].drafts.get(hashlib.sha256(bearer(request)).digest()):
+            body = await json_body(request, {"reason", "detail"})
+            inbox.fail(str(body["reason"]), str(body["detail"]))
+            return web.json_response({})
+        return await handler(request)
+    return wrapped
+
+
 @routes.post(PREFIX + "fail")
+@_draft_or_run
 @run_only
 async def fail(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
     body = await json_body(request, {"reason", "detail"})

@@ -18,6 +18,8 @@ from typing import Any
 
 from .kernel.profiles import TIERS
 
+MAX_USAGE = 2.0
+
 STATE_NAMES = {
     "proposed": "提议", "ready": "就绪", "running": "执行中", "accepting": "待验收",
     "waiting": "等待决定", "done": "完成", "failed": "失败", "cancelled": "已取消",
@@ -29,6 +31,7 @@ PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
 DRAFT_WAIT = 700  # 起草最多调两次模型，每次 300 秒
 OUTPUT_LINES = 10
 MOCK_NOTE = "mock：模型是假的，花费是模拟的"
+SUBSCRIPTION_NOTE = "订阅模式（实验，仅限本人）：消耗订阅额度，花费是按 API 价格折算的模拟值"
 
 
 def home() -> Path:
@@ -39,16 +42,20 @@ def port() -> int:
     return int(os.environ.get("ENS_KERNEL_PORT", PORT))
 
 
-def is_mock() -> bool:
+def mode() -> str:
     try:
-        return (home() / "mode").read_text().strip() == "mock"
+        return (home() / "mode").read_text().strip()
     except FileNotFoundError:
-        return False
+        return "real"
 
 
-def note_mock() -> None:
-    if is_mock():
-        print(MOCK_NOTE, flush=True)
+def is_mock() -> bool:
+    return mode() == "mock"
+
+
+def note_mode() -> None:
+    if note := {"mock": MOCK_NOTE, "subscription": SUBSCRIPTION_NOTE}.get(mode()):
+        print(note, flush=True)
 
 
 def dollars(text: str) -> int:
@@ -271,7 +278,9 @@ def serve(_: argparse.Namespace) -> None:
 def up(a: argparse.Namespace) -> None:
     from . import deploy
 
-    deploy.up(a.key, a.mock)
+    if a.max_usage is not None and not a.subscription:
+        sys.exit("--max-usage 只用于 --subscription")
+    deploy.up(a.key, a.mock, a.subscription, MAX_USAGE if a.max_usage is None else a.max_usage)
 
 
 def down(_: argparse.Namespace) -> None:
@@ -280,13 +289,34 @@ def down(_: argparse.Namespace) -> None:
     deploy.down()
 
 
+def percent(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0
+    if not 0 < value <= 100:
+        raise argparse.ArgumentTypeError("须大于 0 且不超过 100")
+    return value
+
+
+def show_usage() -> None:
+    u = call("GET", "/v1/usage")
+    if u["windows"]:
+        rises = "，".join(f"{clean(name)} 窗口 +{rise:.2f}" for name, rise in u["windows"].items())
+        print(f"订阅用量自启动以来（百分点，上限 {u['max']:g}）：{rises}")
+    else:
+        print(f"订阅用量涨幅：未知（上游响应里还没有用量数据；上限 {u['max']:g} 个百分点）")
+    if u["paused"]:
+        print(clean(u["paused"]))
+
+
 def tiers(a: argparse.Namespace) -> dict[str, str]:
     """只带上用户指定了的档位。"""
     return {k: v for k, v in (("lead_tier", a.lead), ("worker_tier", a.worker)) if v}
 
 
 def new(a: argparse.Namespace) -> None:
-    note_mock()
+    note_mode()
     t = call("POST", "/v1/tasks", {
         "goal": a.goal, "budget_micros": a.budget, "profile": a.profile,
         "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)})
@@ -295,7 +325,7 @@ def new(a: argparse.Namespace) -> None:
 
 
 def draft(a: argparse.Namespace) -> None:
-    note_mock()
+    note_mode()
     old = call("GET", f"/v1/tasks/{a.id}")
     print(f"正在请 {TIERS[old['lead_tier']]} 起草（可能要几分钟）……", flush=True)
     body = {"version": old["contract_version"], "feedback": a.feedback}
@@ -347,7 +377,9 @@ def approve(a: argparse.Namespace) -> None:
 
 
 def status(a: argparse.Namespace) -> None:
-    note_mock()
+    note_mode()
+    if mode() == "subscription":
+        show_usage()
     if a.id is not None:
         return show(call("GET", f"/v1/tasks/{a.id}"))
     tasks = call("GET", "/v1/tasks")
@@ -477,8 +509,11 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--worker", choices=list(TIERS), help=f"干活模型档位，省略则{default}")
 
     s = add("up", up, "用 Docker Compose 启动全部服务", needs_id=False)
-    s.add_argument("--key", action="store_true", help="更换 Anthropic API key")
-    s.add_argument("--mock", action="store_true", help="用假模型按剧本走示例任务，不需要 API key，用来检查安装")
+    s.add_argument("--key", action="store_true", help="更换 Anthropic API key（订阅模式下更换登录凭证）")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--mock", action="store_true", help="用假模型按剧本走示例任务，不需要 API key，用来检查安装")
+    g.add_argument("--subscription", action="store_true", help="实验：用你自己的 Claude 订阅，仅限本人")
+    s.add_argument("--max-usage", type=percent, help=f"订阅用量最多涨几个百分点就暂停，默认 {MAX_USAGE:g}")
     add("down", down, "停止全部服务，保留数据", needs_id=False)
     add("serve", serve, "只启动内核（开发用）", needs_id=False)
     s = add("new", new, "新建任务", needs_id=False)

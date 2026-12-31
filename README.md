@@ -87,6 +87,22 @@ uv run ens down                               # 停止，数据保留
 
 `check_files` 是检查用的文件，验收时覆盖同名的产物。
 
+## 订阅模式（实验，仅限本人）
+
+用你自己的 Claude 订阅做验证，代替 API key。默认关闭，发布前可能移除。Anthropic 的文档没有明确写到可以把订阅用在自制的调度工具上，是否使用请自行判断；不要给别人用，也不要共享凭证。
+
+```bash
+claude setup-token                        # 用官方 Claude Code 得到订阅登录凭证
+export ENS_HOME=~/.agent-ensemble-sub     # 模式定下后不能换
+uv run ens up --subscription              # 从 CLAUDE_CODE_OAUTH_TOKEN 读，没有就提示输入；--key 更换
+```
+
+之后的命令和“试用”相同，停止用 `uv run ens down`。需要 Docker Compose 2.24.4 以上。
+
+- 会消耗订阅额度。`status` 里的花费是按 API 价格折算的模拟值，预算也按它扣。
+- 凭证只由 harness 里的官方 CLI 使用；本项目的网关只计量和放行，原样转发请求头，不保存、不记录。凭证存在 `ENS_HOME/secrets/claude-oauth-token`（仅本人可读）。
+- 上游响应头里如果有订阅用量比例（格式没有官方文档），自 `ens up` 起涨了 2 个百分点就暂停新请求，`--max-usage` 可改，重新运行 `ens up` 重新起算。没有这类响应头时刹车不起作用，`status` 会显示“未知”。
+
 ## 开发和测试
 
 ```bash

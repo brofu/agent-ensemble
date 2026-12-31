@@ -1,0 +1,51 @@
+# ens up --subscription 时叠加在 compose.yaml 上（实验，仅限本人）：
+# 不启动 litellm 和 postgres，换成订阅网关（agent_ensemble.gateway）。需要 Compose 2.24.4 以上。
+services:
+  postgres: !reset null
+  litellm: !reset null
+
+  gateway:
+    image: ens-services:dev
+    pull_policy: never
+    restart: unless-stopped
+    user: "${ENS_UID}:${ENS_GID}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "-m", "agent_ensemble.gateway"]
+    environment:
+      ENS_SUBSCRIPTION_UPSTREAM: "${ENS_SUBSCRIPTION_UPSTREAM:-}"  # 只给测试用，空则官方地址
+    volumes:
+      - "${ENS_HOME}/gateway:/data"
+      - "${ENS_HOME}/secrets/proxy-admin-key:/data/proxy-admin-key:ro"
+    networks: [control, outside]  # 只有它访问上游
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 4000), 4)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  sandbox:
+    environment:
+      ENS_OAUTH_TOKEN_FILE: /data/claude-oauth-token  # 启动 harness 时经标准输入交给它
+    volumes:
+      - "${ENS_HOME}/secrets/claude-oauth-token:/data/claude-oauth-token:ro"
+
+  kernel:
+    environment:
+      ENS_PROXY_URL: http://gateway:4000
+      ENS_SUBSCRIPTION: "1"
+    networks: !override [control, publish]
+    depends_on: !override
+      sandbox: {condition: service_healthy}
+      memory: {condition: service_healthy}
+      gateway: {condition: service_healthy}
+
+networks:
+  db: !reset null
+  publish:  # 只为发布端口；不做地址伪装，内核上不了外网
+    driver_opts: {com.docker.network.bridge.enable_ip_masquerade: "false"}
+
+volumes:
+  pgdata: !reset null

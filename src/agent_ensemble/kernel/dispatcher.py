@@ -46,6 +46,7 @@ class Config:
     harness_memory_url: str = "http://127.0.0.1:8702"
     harness_model_url: str = "http://127.0.0.1:4000"
     max_runs: int = 4
+    subscription: bool = False  # 订阅模式：代理是我们的网关，起草要经 harness
     interval: float = 2  # 轮询间隔（秒），下同
     retry_base: float = 5
     retry_max: float = 300
@@ -71,6 +72,7 @@ class Config:
             if url := env.get(f"ENS_HARNESS_{name.upper()}_URL"):
                 setattr(c, f"harness_{name}_url", url)
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
+        c.subscription = env.get("ENS_SUBSCRIPTION") == "1"
         return c
 
 
@@ -149,6 +151,7 @@ class Dispatcher:
         self.next_meter = 0.0
         self.stale: set[int] = set()  # 上次内核可能没来得及停用 key 的任务
         self.drafting: set[int] = set()  # 正在起草契约的任务
+        self.drafts: dict[bytes, Any] = {}  # 起草用的 harness：凭证哈希 -> 收稿处
 
     # ---- 启停 ----
 
@@ -363,7 +366,10 @@ class Dispatcher:
         ours |= {self.name(run["id"]) for run in self.kernel.open_runs()}
         for item in items:
             name, id = str(item.get("run_id", "")), item["id"]
-            if name.startswith(prefix) and name not in ours and id not in self.sweeping:
+            draft = f"draft-{self.kernel.instance}-"  # 起草用的 harness，内核重启后也要清
+            orphan = name.startswith(prefix) and name not in ours or \
+                name.startswith(draft) and name not in {draft + str(t) for t in self.drafting}
+            if orphan and id not in self.sweeping:
                 task = self.sweeping[id] = asyncio.create_task(self._remove(kind, id))
                 task.add_done_callback(lambda _, id=id: self.sweeping.pop(id, None))
 

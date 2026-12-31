@@ -5,11 +5,14 @@ description = "通用任务基础设施"
 requires-python = ">=3.12"
 dependencies = ["aiohttp>=3.10"]
 
+[project.optional-dependencies]
+harness = ["claude-agent-sdk==0.2.205"]
+
 [project.scripts]
 ens = "agent_ensemble.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "agent-ensemble[harness]"]
 
 [build-system]
 requires = ["hatchling"]

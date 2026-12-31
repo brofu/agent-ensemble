@@ -101,11 +101,11 @@ class World:
             await asyncio.sleep(0.2)
         return value
 
-    async def task(self, *lead, budget="1"):
+    async def task(self, *lead, budget="1", contract=CONTRACT):
         """新建并批准一个任务。"""
         self.model.steps["lead"], self.model.requests = list(lead), []
         id = re.search(r"T\d+", await self.ens("new", "写一个文件", "--budget", budget))[0]
-        await self.ens("contract", id, "--set", "-", stdin=json.dumps(CONTRACT))
+        await self.ens("contract", id, "--set", "-", stdin=json.dumps(contract))
         await self.ens("approve", id, "--yes")
         return id
 
@@ -125,7 +125,7 @@ class World:
         return docker("ps", "-aq", "--filter", f"label=ens.harness={self.scope}").split()
 
     def sandboxes(self):
-        ours = f"run-{self.kernel_instance()}-"
+        ours = f"-{self.kernel_instance()}-"  # 执行用的 run- 和验收用的 check-
         rows = docker("ps", "-a", "--filter", "label=ens.managed", "--format", "{{.Names}} {{.Labels}}")
         return [r.split()[0] for r in rows.splitlines() if ours in r]
 
@@ -165,7 +165,7 @@ async def test_ask_answer_and_deliver(w):
     texts = [cmdlines(), *(docker("inspect", c) + docker("logs", c, check=False) for c in w.harnesses() + w.sandboxes())]
     assert len(w.harnesses()) == 1 and w.sandboxes()
     await w.ens("answer", id, "就叫 a")
-    out = await w.shows(id, "待验收")
+    out = await w.shows(id, "完成")
     assert "做好了" in out and "尝试 1/3" in out, out
     assert "就叫 a" in json.dumps(w.model.requests[-1]["body"]["messages"], ensure_ascii=False)
     with tarfile.open(w.home / "artifacts/run-1/001.tar") as tar:
@@ -188,7 +188,7 @@ async def test_killed_harness_is_retried(w):
     await w.asked(2)
     w.model.steps["lead"] = [WRITE, SUBMIT]
     docker("kill", *w.harnesses())
-    out = await w.shows(id, "待验收")
+    out = await w.shows(id, "完成")
     assert "尝试 2/3" in out and "Run 1" in out and "crashed" in out, out
     assert "上一次失败的原因" in w.lead_system(-1)
 
@@ -201,7 +201,7 @@ async def test_destroyed_sandbox_is_retried(w):
     docker("rm", "-f", *old)
     out = await w.shows(id, "尝试 2/3")
     w.model.steps["lead"] = [WRITE, SUBMIT]
-    out = await w.shows(id, "待验收")
+    out = await w.shows(id, "完成")
     assert "crashed" in out, out
 
 
@@ -213,7 +213,7 @@ async def test_killed_kernel_recovers(w):
     await w.kill("kernel")
     w.model.steps["lead"] = [WRITE, SUBMIT]
     await w.up("kernel")
-    out = await w.shows(id, "待验收")
+    out = await w.shows(id, "完成")
     assert "尝试 2/3" in out, out
     assert not set(old) & set(w.harnesses())
 
@@ -226,7 +226,7 @@ async def test_killed_sandbox_service_recovers(w):
     w.model.steps["lead"] = [WRITE, SUBMIT]
     await asyncio.sleep(1)
     await w.up("sandbox")
-    out = await w.shows(id, "待验收", 90)
+    out = await w.shows(id, "完成", 90)
     assert "尝试 2/3" in out, out
 
 
@@ -241,8 +241,53 @@ async def test_cancel_during_submit(w):
     await w.ens("cancel", id)
     out = await w.shows(id, "已取消")
     await w.clean()
-    assert "待验收" not in out
+    assert "待验收" not in out and "完成" not in out.split("历史")[0]
     assert not list((w.home / "artifacts").iterdir())
+
+
+@scenario
+async def test_rejected_until_right(w):
+    """错的被程序退回，改了测试也没用；对了还要过人这一关；最后取回产物。"""
+    contract = {"goal": "写 add", "check_files": {
+        "test_add.py": "from add import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"}, "acceptance": [
+        {"id": "tests", "kind": "program", "description": "测试通过", "command": "python -m pytest -q test_add.py"},
+        {"id": "readable", "kind": "human", "description": "易读"}]}
+
+    def deliver(body, extra=""):
+        code = f"printf 'def add(a, b):\\n    return {body}\\n' > add.py; {extra}"
+        return [("bash", {"command": code}), ("submit", {"summary": "好了", "artifacts": ["/workspace"]})]
+
+    fake = "printf 'def test_add():\\n    pass\\n' > test_add.py"
+    id = await w.task(*deliver("a - b", fake), *deliver("a + b"), *deliver("b + a"), contract=contract)
+    out = await w.shows(id, "待你判定", 90)
+    assert "[tests] 不通过" in out and "assert -1 == 5" in out and "尝试 2/3" in out, out
+    assert "assert -1 == 5" in w.lead_system(-1)  # 第二次执行知道错在哪
+    await w.ens("reject", id, "请换个写法")
+    out = await w.shows(id, "尝试 3/3")
+    out = await w.shows(id, "待你判定", 90)
+    assert "请换个写法" in w.lead_system(-1)
+    await w.ens("accept", id, "--yes")
+    assert "完成" in (await w.ens("status", id)).split("\n")[0]
+    await w.ens("fetch", id, str(w.home / "got"))
+    assert "b + a" in (w.home / "got/add.py").read_text()
+
+
+@scenario
+async def test_killed_while_accepting(w):
+    """验收途中先后强杀内核和沙箱服务，重启后重新验收，不多占尝试次数。"""
+    slow = {"goal": "写一个文件", "acceptance": [
+        {"id": "t", "kind": "program", "description": "慢", "command": "test -f out/a.txt && sleep 8"}]}
+    id = await w.task(WRITE, SUBMIT, contract=slow)
+
+    async def checking():
+        return f"check-{w.kernel_instance()}-1-" in docker(
+            "ps", "--filter", "label=ens.managed", "--format", "{{.Labels}}")
+    for service in ("kernel", "sandbox"):
+        await w.until(checking)
+        await w.kill(service)
+        await w.up(service)
+    out = await w.shows(id, "完成", 90)
+    assert "尝试 1/3" in out and "[t] 通过" in out, out
 
 
 @scenario

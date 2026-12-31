@@ -17,7 +17,17 @@ CONTRACT = {
         {"id": "readable", "kind": "human", "description": "易读"},
     ],
 }
-PASS = {"tests": True, "readable": True}
+PASS = {"tests": True}
+OK = {"readable": True}
+
+
+def finish(k, task, passed=True):
+    """程序项和人工项都记录完。"""
+    run = k.task(task)["runs"][-1]["id"]
+    if not passed:
+        return k.record_checks(run, {"tests": False})
+    k.record_checks(run, PASS)
+    return k.review(task, run, OK)
 
 
 @pytest.fixture
@@ -57,7 +67,7 @@ def test_happy_path(k, ready):
     run = k.start_run(ready)
     k.submit(run, {"summary": "做完了"})
     assert state(k, ready) == State.ACCEPTING  # 说做完了不等于完成
-    assert k.record_acceptance(ready, PASS) is State.DONE
+    assert finish(k, ready) is State.DONE
     moves = [(e["from_state"], e["to_state"]) for e in k.task(ready)["events"] if e["kind"] == "state"]
     assert moves == [("proposed", "ready"), ("ready", "running"), ("running", "accepting"),
                      ("accepting", "done")]
@@ -91,20 +101,93 @@ def test_malformed_contracts_are_rejected(k, bad):
 
 
 @pytest.mark.parametrize("results", [
-    {}, {"tests": True}, {**PASS, "other": True}, {"tests": 1, "readable": True}])
-def test_acceptance_must_cover_every_item(k, ready, results):
-    k.submit(k.start_run(ready), {})
+    {}, {**PASS, "other": True}, {"tests": 1}, {**PASS, **OK}, OK, [True]])
+def test_checks_must_cover_exactly_the_program_items(k, ready, results):
+    run = k.start_run(ready)
+    k.submit(run, {})
     with pytest.raises(ValueError):
-        k.record_acceptance(ready, results)
+        k.record_checks(run, results)
     assert state(k, ready) == State.ACCEPTING
 
 
+@pytest.mark.parametrize("results", [{}, {**OK, **PASS}, PASS, {"readable": 1}])
+def test_review_must_cover_exactly_the_human_items(k, ready, results):
+    run = k.start_run(ready)
+    k.submit(run, {})
+    k.record_checks(run, PASS)
+    with pytest.raises(ValueError):
+        k.review(ready, run, results, "x")
+    assert state(k, ready) == State.ACCEPTING
+
+
+def test_review_waits_for_checks_and_records_once(k, ready):
+    run = k.start_run(ready)
+    k.submit(run, {})
+    with pytest.raises(Conflict):
+        k.review(ready, run, OK)
+    assert k.record_checks(run, PASS, {"tests": {"command": "pytest"}}) is State.ACCEPTING
+    with pytest.raises(Conflict):
+        k.record_checks(run, PASS)
+    with pytest.raises(ValueError):  # 不通过要写意见
+        k.review(ready, run, {"readable": False}, " ")
+    assert k.accepting() == [{"task_id": ready, "run_id": run, "checked": True}]
+    assert k.review(ready, run, {"readable": False}, "太绕") is State.READY
+    kinds = [(e["kind"], e["actor"]) for e in k.task(ready)["events"][-3:]]
+    assert kinds == [("checked", "verifier"), ("reviewed", "human"), ("state", "verifier")]
+    assert k.task(ready)["events"][-1]["data"]["comment"] == "太绕"
+    with pytest.raises(Conflict):
+        k.review(ready, run, OK)
+
+
+def test_results_of_an_old_run_are_refused(k, ready):
+    old = k.start_run(ready)
+    k.submit(old, {})
+    finish(k, ready, passed=False)
+    new = k.start_run(ready)
+    k.submit(new, {})
+    for record in (lambda: k.record_checks(old, PASS), lambda: k.review(ready, old, OK)):
+        with pytest.raises(Conflict):
+            record()
+    k.record_checks(new, PASS)
+    with pytest.raises(Conflict):
+        k.review(ready, old, OK)
+
+
+def test_results_after_cancel_are_refused(k, ready):
+    run = k.start_run(ready)
+    k.submit(run, {})
+    k.record_checks(run, PASS)
+    k.cancel(ready)
+    for record in (lambda: k.record_checks(run, PASS), lambda: k.review(ready, run, OK)):
+        with pytest.raises(Conflict):
+            record()
+
+
+def test_contract_without_human_items_finishes_on_checks_alone(k):
+    task = k.create_project("x", 1)
+    k.approve(task, k.set_contract(task, {"goal": "g", "acceptance": CONTRACT["acceptance"][:1]}))
+    run = k.start_run(task)
+    k.submit(run, {})
+    assert k.record_checks(run, PASS) is State.DONE
+
+
+@pytest.mark.parametrize("files", [
+    [], {"a": 1}, {"": "x"}, {"/etc/x": "x"}, {"a/../b": "x"}, {"..": "x"}, {".": "x"}, {"a/": "x"},
+    {"./a": "x"}, {"a//b": "x"}, {"a\nb": "x"}, {"a": "x", "a/b": "x"}, {"a": "\ud800"},
+    {"a": "x" * (1 << 20), "b": "x"}, {f"f{i}": "" for i in range(101)}])
+def test_bad_check_files_are_rejected(k, files):
+    task = k.create_project("x", 1)
+    assert k.task(task)["contract"]["check_files"] == {}
+    with pytest.raises(InvalidContract):
+        k.set_contract(task, {**CONTRACT, "check_files": files})
+    k.set_contract(task, {**CONTRACT, "check_files": {"tests/a.py": "x" * (1 << 20)}})
+
+
 def test_failed_acceptance_retries_then_fails(k, ready):
-    bad = {**PASS, "tests": False}
     k.submit(k.start_run(ready), {})
-    assert k.record_acceptance(ready, bad) is State.READY
+    assert finish(k, ready, passed=False) is State.READY
     k.submit(k.start_run(ready), {})
-    assert k.record_acceptance(ready, bad) is State.FAILED
+    assert finish(k, ready, passed=False) is State.FAILED
     assert k.task(ready)["reason"] == Reason.ACCEPTANCE_FAILED
 
 

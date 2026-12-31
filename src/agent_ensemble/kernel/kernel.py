@@ -96,13 +96,27 @@ class Kernel:
                 raise Conflict("契约已冻结。要修改，请等任务失败后重开时提供新契约")
             return self._save_contract(db, task, contract)
 
+    def approvable(self, task_id: int, version: int) -> tuple[dict[str, Any], str]:
+        """不改任何东西地检查能否批准，返回契约和模板名。试跑验收项之前用。"""
+        task = self._task(self.store.db, task_id)
+        contract = self._check_approval(task, version)
+        if task["state"] != State.PROPOSED:
+            raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.PROPOSED}")
+        return contract, task["profile"]
+
+    @staticmethod
+    def _check_approval(task: sqlite3.Row, version: int) -> dict[str, Any]:
+        if task["contract_version"] != version:
+            raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
+        contract = json.loads(task["contract"])
+        contracts.check_complete(contract)
+        return contract
+
     def approve(self, task_id: int, version: int) -> None:
         """批准指定版本的契约。版本不符说明人看到的不是最新内容。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
-            if task["contract_version"] != version:
-                raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
-            contracts.check_complete(json.loads(task["contract"]))
+            self._check_approval(task, version)
             self._move(db, task, State.READY, Actor.HUMAN, {"contract_version": version},
                        require=State.PROPOSED)
 
@@ -125,6 +139,31 @@ class Kernel:
             if run := self._open_run(db, task_id):
                 self._end_run(db, run["id"], "cancelled")
 
+    def reopenable(self, task_id: int, **changes: Any) -> str:
+        """不改任何东西地检查能否重开，返回模板名。试跑验收项之前用。"""
+        task = self._task(self.store.db, task_id)
+        self._check_reopen(task, **changes)
+        return task["profile"]
+
+    @staticmethod
+    def _check_reopen(task: sqlite3.Row, budget_micros: int | None = None,
+                      contract: dict[str, Any] | None = None, lead_tier: str | None = None,
+                      worker_tier: str | None = None) -> tuple[str, str]:
+        if budget_micros is not None:
+            _positive("预算", budget_micros)
+        elif task["reason"] == Reason.BUDGET_EXHAUSTED:
+            raise ValueError("任务因额度用完而失败，重开时必须提供新的预算上限")
+        if budget_micros is not None and budget_micros < task["budget_micros"]:
+            raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
+        if contract is not None:
+            contracts.check_complete(contract)
+        template = PROFILES[task["profile"]]
+        tiers = (_tier(template, "主模型档位", task["lead_tier"] if lead_tier is None else lead_tier),
+                 _tier(template, "干活模型档位", task["worker_tier"] if worker_tier is None else worker_tier))
+        if task["state"] != State.FAILED:
+            raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.FAILED}")
+        return tiers
+
     def reopen(
         self,
         task_id: int,
@@ -136,19 +175,8 @@ class Kernel:
         """重开失败的任务，可同时提高预算、修改契约、更换模型档位。尝试次数重新计算。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
-            if budget_micros is not None:
-                _positive("预算", budget_micros)
-            elif task["reason"] == Reason.BUDGET_EXHAUSTED:
-                raise ValueError("任务因额度用完而失败，重开时必须提供新的预算上限")
-            if budget_micros is not None and budget_micros < task["budget_micros"]:
-                raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
-            if contract is not None:
-                contracts.check_complete(contract)
-            template = PROFILES[task["profile"]]
-            lead_tier = _tier(
-                template, "主模型档位", task["lead_tier"] if lead_tier is None else lead_tier)
-            worker_tier = _tier(
-                template, "干活模型档位", task["worker_tier"] if worker_tier is None else worker_tier)
+            lead_tier, worker_tier = self._check_reopen(
+                task, budget_micros, contract, lead_tier, worker_tier)
             data = {"budget_micros": budget_micros,
                     "lead_tier": lead_tier, "worker_tier": worker_tier}
             self._move(db, task, State.READY, Actor.HUMAN, data, require=State.FAILED)
@@ -238,26 +266,84 @@ class Kernel:
         with self.store.write() as db:
             self._event(db, self.run(run_id)["task_id"], Actor.SCHEDULER, kind, data, run_id)
 
-    # ---- 验收程序 ----
+    # ---- 验收 ----
 
-    def record_acceptance(self, task_id: int, results: dict[str, bool], evidence: Any = None) -> State:
-        """记录验收结果。必须逐项覆盖契约中的每个验收项，由内核判定是否通过。"""
+    def record_checks(self, run_id: int, results: dict[str, bool], evidence: Any = None) -> State:
+        """验收程序记录程序项结果。有不通过的就算失败；全过且有人工项则等人判定。"""
+        _positive("Run 编号", run_id)
+        with self.store.write() as db:
+            run = db.execute("SELECT task_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run is None:
+                raise NotFound(f"没有 Run {run_id}")
+            task = self._task(db, run["task_id"])
+            self._accepting(db, task, run_id)
+            if self._checked(db, run_id):
+                raise Conflict("这次 Run 的程序项结果已经记录过")
+            items = self._items(task, "program", results)
+            data = {"results": results, "evidence": evidence, "items": items}
+            if not all(results.values()):
+                return self._retry_or_fail(
+                    db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
+            if any(i["kind"] == "human" for i in json.loads(task["contract"])["acceptance"]):
+                self._event(db, task["id"], Actor.VERIFIER, "checked", data, run_id)
+                return State.ACCEPTING
+            self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
+            return State.DONE
+
+    def review(self, task_id: int, run_id: int, results: dict[str, bool], comment: str = "") -> State:
+        """人判定人工项。不通过时意见必填，会进入下一次 Run 的历史记录。"""
+        _positive("Run 编号", run_id)
+        if not isinstance(comment, str):
+            raise ValueError("意见必须是文字")
+        comment.encode()
         with self.store.write() as db:
             task = self._task(db, task_id)
-            if task["state"] != State.ACCEPTING:
-                raise Conflict("任务不在待验收状态")
-            expected = {i["id"] for i in json.loads(task["contract"])["acceptance"]}
-            if set(results) != expected or not all(type(v) is bool for v in results.values()):
-                raise ValueError("验收结果必须与契约的验收项一一对应")
-            run_id = db.execute(
-                "SELECT max(id) FROM runs WHERE task_id = ?", (task_id,)
-            ).fetchone()[0]
-            data = {"results": results, "evidence": evidence}
-            if all(results.values()):
+            self._accepting(db, task, run_id)
+            if not self._checked(db, run_id):
+                raise Conflict("程序项还没有验收完")
+            items = self._items(task, "human", results)
+            passed = all(results.values())
+            if not passed:
+                _nonempty("意见（判为不通过时必填）", comment)
+            data = {"results": results, "items": items, "comment": comment}
+            self._event(db, task["id"], Actor.HUMAN, "reviewed", data, run_id)
+            if passed:
                 self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
                 return State.DONE
             return self._retry_or_fail(
                 db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
+
+    def accepting(self) -> list[dict[str, Any]]:
+        """待验收的任务：最近一次 Run，以及程序项是否已经验收完。"""
+        rows = self.store.db.execute(
+            "SELECT t.id AS task_id, max(r.id) AS run_id FROM tasks t JOIN runs r ON r.task_id = t.id"
+            " WHERE t.state = ? GROUP BY t.id ORDER BY t.id", (State.ACCEPTING,)).fetchall()
+        return [{**dict(r), "checked": self._checked(self.store.db, r["run_id"])} for r in rows]
+
+    @staticmethod
+    def _accepting(db: sqlite3.Connection, task: sqlite3.Row, run_id: int) -> None:
+        if task["state"] != State.ACCEPTING:
+            raise Conflict("任务不在待验收状态")
+        last = db.execute("SELECT id, outcome FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                          (task["id"],)).fetchone()
+        if last is None or last["id"] != run_id or last["outcome"] != "submitted":
+            raise Conflict("结果不是针对当前这次 Run 的")
+
+    @staticmethod
+    def _checked(db: sqlite3.Connection, run_id: int) -> bool:
+        return db.execute("SELECT 1 FROM events WHERE run_id = ? AND kind = 'checked'",
+                          (run_id,)).fetchone() is not None
+
+    @staticmethod
+    def _items(task: sqlite3.Row, kind: str, results: Any) -> dict[str, str]:
+        """结果必须与这一类验收项一一对应。返回 {id: 描述}。"""
+        items = {i["id"]: i["description"]
+                 for i in json.loads(task["contract"])["acceptance"] if i["kind"] == kind}
+        if not isinstance(results, dict) or set(results) != set(items) \
+                or not all(type(v) is bool for v in results.values()):
+            label = "程序项" if kind == "program" else "人工项"
+            raise ValueError(f"结果必须与契约的{label}一一对应，值为 true 或 false")
+        return items
 
     # ---- 查询 ----
 

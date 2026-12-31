@@ -97,6 +97,7 @@ def _clean(data: bytes, max_bytes: int) -> Archive:
         if len(end) < 512 or end.count(0) != len(end):
             raise SandboxError("归档格式错误")
         accepted, skipped = _layout(members)
+        is_dir = any(m.isdir() and _parts(m.name) == () for m in members)  # 打包目录时才有 "./"
         links = {where: m.linkname for m, where in accepted if m.issym()}
         budget = [MAX_STEPS]
         files: set[tuple[str, ...]] = set()
@@ -124,4 +125,4 @@ def _clean(data: bytes, max_bytes: int) -> Archive:
                     skipped.append(m.name)
                     continue
                 target.addfile(info, body)
-    return Archive(out.getvalue(), skipped)
+    return Archive(out.getvalue(), skipped, is_dir)

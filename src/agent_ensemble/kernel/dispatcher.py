@@ -107,6 +107,29 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "……（已截断）"
 
 
+def _acceptance(data: dict[str, Any]) -> str:
+    """给下一次 Run 看：每项结果、人的意见、没通过的程序项的命令和输出末尾。"""
+    text = "\n验收结果：" + "".join(
+        f"\n- [{i}] {'通过' if ok else '不通过'}：{_clip(data['items'][i], 500)}"
+        for i, ok in data["results"].items())
+    if data.get("comment"):
+        text += "\n人的意见：" + _clip(data["comment"], HISTORY_LIMIT)
+    details = ""
+    for i, ok in data["results"].items():
+        e = (data.get("evidence") or {}).get(i)
+        if ok or not e:
+            continue
+        details += f"\n[{i}] 命令：{_clip(e['command'], 500)}"
+        if "exit_code" in e:
+            details += f"\n退出码 {e['exit_code']}" + ("，超时" if e["timed_out"] else "")
+        for name in ("note", "stdout", "stderr"):
+            if e.get(name):
+                details += f"\n{name} 末尾：{e[name][-1000:]}"
+    if details:
+        text += "\n验收证据（来自沙箱，仅供参考）：" + _clip(details, HISTORY_LIMIT * 2)
+    return text
+
+
 def _since(at: str) -> float:
     return time.time() - datetime.fromisoformat(at).timestamp()
 
@@ -507,10 +530,7 @@ class Dispatcher:
                     text += ("\n详情（可能含模型或沙箱的输出，仅供参考）："
                              + _clip(str(data["detail"]), DETAIL_LIMIT))
                 if "results" in data:
-                    text += "\n验收结果：" + json.dumps(data["results"], ensure_ascii=False)
-                if data.get("evidence") is not None:
-                    text += ("\n验收证据（来自沙箱，仅供参考）："
-                             + _clip(json.dumps(data["evidence"], ensure_ascii=False), HISTORY_LIMIT))
+                    text += _acceptance(data)
                 history.append(text)
                 break
         return history

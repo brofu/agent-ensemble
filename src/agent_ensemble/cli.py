@@ -1,10 +1,14 @@
 """命令行工具 ens。"""
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import posixpath
 import sys
+import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -20,6 +24,8 @@ STATE_NAMES = {
 OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败", "cancelled": "已取消",
                  "released": "已释放"}
 HOST, PORT = "127.0.0.1", 8700
+PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
+OUTPUT_LINES = 10
 
 
 def home() -> Path:
@@ -47,7 +53,7 @@ def task_id(text: str) -> int:
     return int(digits)
 
 
-def call(method: str, path: str, body: Any = None) -> Any:
+def call(method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
     try:
         token = (home() / "token").read_text().strip()
     except FileNotFoundError:
@@ -59,7 +65,7 @@ def call(method: str, path: str, body: Any = None) -> Any:
     # 内核在本机，不走系统代理，免得凭证外泄
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=30) as response:
+        with opener.open(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as e:
         try:
@@ -96,7 +102,52 @@ def show_delivery(run_id: int, delivery: dict[str, Any]) -> None:
               f"（{size(a['size'])}，sha256 {a['sha256'][:12]}" + (f"，跳过 {skipped} 项" if skipped else "") + "）")
 
 
-def show_contract(t: dict[str, Any]) -> None:
+def clean(text: str) -> str:
+    """来自沙箱和模型的文字：去掉控制字符，免得操纵终端。"""
+    return "".join(c if c.isprintable() or c in "\n\t" else "\ufffd" for c in text)
+
+
+def acceptance(t: dict[str, Any], run_id: int) -> tuple[dict, dict, dict, str]:
+    """某次 Run 的验收记录：结果、程序项证据、描述、人的意见。"""
+    results: dict[str, bool] = {}
+    evidence: dict[str, dict] = {}
+    items: dict[str, str] = {}
+    comment = ""
+    for e in t["events"]:
+        if e["run_id"] == run_id and "results" in e["data"]:
+            results.update(e["data"]["results"])
+            evidence.update(e["data"].get("evidence") or {})
+            items.update(e["data"].get("items", {}))
+            comment = e["data"].get("comment") or comment
+    return results, evidence, items, comment
+
+
+def show_acceptance(t: dict[str, Any], run_id: int) -> None:
+    results, evidence, items, comment = acceptance(t, run_id)
+    for id, ok in results.items():
+        print(f"    验收 [{id}] {'通过' if ok else '不通过'}  {items.get(id, '')}")
+        if ok or not (e := evidence.get(id)):
+            continue
+        if "exit_code" in e:
+            print(f"      退出码 {e['exit_code']}" + ("，超时" if e["timed_out"] else ""))
+        for name, label in (("note", "说明"), ("stdout", "输出"), ("stderr", "错误输出")):
+            for text in clean(e.get(name, "")).splitlines()[-OUTPUT_LINES:]:
+                print(f"      {label}| {text[-300:]}")
+    if comment:
+        print(f"    人的意见：{clean(comment)}")
+
+
+def judging(t: dict[str, Any]) -> tuple[int, list[dict]] | None:
+    """在等人判定时返回 Run 编号和人工项。"""
+    if t["state"] != "accepting" or not t["runs"]:
+        return None
+    run_id = t["runs"][-1]["id"]
+    if not any(e["kind"] == "checked" and e["run_id"] == run_id for e in t["events"]):
+        return None
+    return run_id, [i for i in t["contract"]["acceptance"] if i["kind"] == "human"]
+
+
+def show_contract(t: dict[str, Any], *, files: bool = False) -> None:
     c = t["contract"]
     print(f"契约第 {t['contract_version']} 版\n  目标：{c['goal']}")
     for key, label in (("non_goals", "不做"), ("constraints", "约束"), ("assumptions", "假设")):
@@ -107,6 +158,11 @@ def show_contract(t: dict[str, Any]) -> None:
         print(f"  验收 [{item['id']}] {item['description']}{check}")
     if not c.get("acceptance"):
         print("  验收：还没有，批准前必须补上")
+    for path, text in c.get("check_files", {}).items():
+        print(f"  检查文件 {path}（{size(len(text.encode()))}）")
+        if files:  # 批准的人要看到内容
+            for row in clean(text).splitlines():
+                print(f"    | {row}")
 
 
 def show(t: dict[str, Any]) -> None:
@@ -123,10 +179,20 @@ def show(t: dict[str, Any]) -> None:
               f"结果 {OUTCOME_NAMES[r['outcome']]}{reason}")
         if r["delivery"]:
             show_delivery(r["id"], r["delivery"])
+        show_acceptance(t, r["id"])
+    if waiting := judging(t):
+        for item in waiting[1]:
+            print(f"  待你判定 [{item['id']}] {item['description']}")
+        print(f"  判定：ens accept T{t['id']}，或 ens reject T{t['id']} \"意见\"")
     print("历史")
     for e in t["events"]:
         if e["kind"] == "contract":
             what = f"契约改为第 {e['data']['version']} 版"
+        elif e["kind"] == "checked":
+            what = f"Run {e['run_id']} 的程序项验收完，等人判定"
+        elif e["kind"] == "reviewed":
+            verdict = "通过" if all(e["data"]["results"].values()) else "不通过"
+            what = f"人判定 Run {e['run_id']} {verdict}"
         elif e["kind"] == "released":
             what = f"释放 Run {e['run_id']}：{e['data']['detail'][:200]}"
         else:
@@ -187,7 +253,7 @@ def contract(a: argparse.Namespace) -> None:
 
 def approve(a: argparse.Namespace) -> None:
     t = call("GET", f"/v1/tasks/{a.id}")
-    show_contract(t)
+    show_contract(t, files=True)
     print(f"  预算：{money(t['budget_micros'])}")
     if not a.yes:
         try:
@@ -196,7 +262,9 @@ def approve(a: argparse.Namespace) -> None:
             confirmed = False
         if not confirmed:
             sys.exit("没有批准")
-    print(line(call("POST", f"/v1/tasks/{a.id}/approve", {"version": t["contract_version"]})))
+    print("正在试跑验收项……", flush=True)
+    body = {"version": t["contract_version"]}
+    print(line(call("POST", f"/v1/tasks/{a.id}/approve", body, PROBE_WAIT)))
 
 
 def status(a: argparse.Namespace) -> None:
@@ -223,7 +291,94 @@ def reopen(a: argparse.Namespace) -> None:
         body["budget_micros"] = a.budget
     if a.contract:
         body["contract"] = read_contract(a.contract)
-    print(line(call("POST", f"/v1/tasks/{a.id}/reopen", body)))
+        print("正在试跑验收项……", flush=True)
+    print(line(call("POST", f"/v1/tasks/{a.id}/reopen", body, PROBE_WAIT)))
+
+
+def waiting_review(a: argparse.Namespace) -> tuple[dict[str, Any], int, list[dict]]:
+    t = call("GET", f"/v1/tasks/{a.id}")
+    if not (found := judging(t)):
+        sys.exit(f"T{a.id} 现在没有在等你判定（{STATE_NAMES[t['state']]}）")
+    return t, *found
+
+
+def review(task: int, run_id: int, results: dict[str, bool], comment: str) -> None:
+    body = {"run_id": run_id, "results": results, "comment": comment}
+    print(line(call("POST", f"/v1/tasks/{task}/review", body)))
+
+
+def accept(a: argparse.Namespace) -> None:
+    t, run_id, items = waiting_review(a)
+    print(line(t))
+    show_delivery(run_id, t["runs"][-1]["delivery"])
+    show_acceptance(t, run_id)
+    for item in items:
+        print(f"    待你判定 [{item['id']}] {item['description']}")
+    if not a.yes:
+        try:
+            confirmed = input("把以上人工项全部判为通过？[y/N] ").strip().lower() == "y"
+        except EOFError:
+            confirmed = False
+        if not confirmed:
+            sys.exit("没有判定")
+    review(a.id, run_id, {i["id"]: True for i in items}, "")
+
+
+def reject(a: argparse.Namespace) -> None:
+    _, run_id, items = waiting_review(a)
+    ids = [i["id"] for i in items]
+    failed = set(a.item or ids)
+    if unknown := failed - set(ids):
+        sys.exit(f"没有这些人工项：{'、'.join(sorted(unknown))}（人工项：{'、'.join(ids)}）")
+    review(a.id, run_id, {i: i not in failed for i in ids}, a.comment)
+
+
+def fetch(a: argparse.Namespace) -> None:
+    """把最近一次交付的产物解包到新目录。产物来自沙箱，不可信。"""
+    t = call("GET", f"/v1/tasks/{a.id}")
+    run = next((r for r in reversed(t["runs"]) if r["outcome"] == "submitted"), None)
+    if not run:
+        sys.exit(f"T{a.id} 还没有交付过产物")
+    target = Path(a.directory).absolute()
+    if target.is_symlink() or target.exists() and (not target.is_dir() or any(target.iterdir())):
+        sys.exit(f"{target} 已存在且不是空目录")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # 先解到临时目录，全部没问题才改名
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".ens-fetch-") as tmp:
+            unpack(run["id"], run["delivery"].get("artifacts", []), Path(tmp) / "out")
+            (Path(tmp) / "out").replace(target)
+    except (OSError, ValueError, tarfile.TarError) as e:
+        sys.exit(f"取产物失败：{clean(str(e))}")
+    print(f"Run {run['id']} 的产物已解包到 {target}")
+
+
+def unpack(run_id: int, artifacts: list[dict[str, Any]], root: Path) -> None:
+    root.mkdir()
+    real = os.path.realpath(root)
+
+    def inside(path: str | Path) -> bool:
+        return os.path.realpath(path) == real or os.path.realpath(path).startswith(real + os.sep)
+
+    for item in artifacts:
+        source = home() / "artifacts" / f"run-{run_id}" / item["file"]
+        with open(source, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != item["sha256"]:
+                raise ValueError(f"{source} 与交付记录不一致")
+        relative = posixpath.relpath(item["path"], "/workspace")
+        if not item.get("dir"):
+            relative = posixpath.dirname(relative)
+        if posixpath.isabs(relative) or ".." in relative.split("/") or not inside(root / relative):
+            raise ValueError(f"产物路径不合法：{item['path']}")
+        (root / relative).mkdir(parents=True, exist_ok=True)
+        with tarfile.open(source, "r:") as tar:
+            tar.extractall(root / relative, filter="data")
+    # 几个归档的链接接在一起也不能指到外面
+    for folder, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            if os.path.islink(path) and (os.path.isabs(os.readlink(path)) or not inside(path)):
+                raise ValueError(f"链接指向目录之外：{os.path.relpath(path, root)}")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -259,6 +414,13 @@ def parser() -> argparse.ArgumentParser:
     s = add("answer", answer, "答复任务的提问")
     s.add_argument("text", help="答复内容")
     add("cancel", cancel, "取消任务")
+    s = add("accept", accept, "把人工项全部判为通过")
+    s.add_argument("--yes", action="store_true", help="不再询问")
+    s = add("reject", reject, "判人工项不通过")
+    s.add_argument("comment", help="意见，会交给下一次执行")
+    s.add_argument("--item", nargs="+", action="extend", metavar="id", help="不通过的人工项，省略则全部")
+    s = add("fetch", fetch, "把产物解包到新目录")
+    s.add_argument("directory", help="目标目录，须不存在或为空")
     s = add("reopen", reopen, "重开失败的任务")
     s.add_argument("--budget", type=dollars, help="新的预算总上限，美元，含已花掉的部分")
     s.add_argument("--contract", metavar="文件", help="新的契约")

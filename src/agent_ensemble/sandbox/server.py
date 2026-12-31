@@ -35,7 +35,7 @@ MAX_FILES = 200 * 1024 * 1024
 MAX_EXEC_TIMEOUT = 600
 MAX_INFLIGHT = 16  # 每个沙箱同时处理的 Run 请求数
 MAX_SKIPPED_HEADER = 4000
-MAX_HARNESS_BODY = 4 * 1024 * 1024
+MAX_HARNESS_BODY = 8 * 1024 * 1024  # 运行包里有 check_files，转义后会变大
 CLEAN_INTERVAL = 30
 ERRORS = ((Conflict, 409, "conflict"), (SandboxNotFound, 404, "sandbox_not_found"), (Unsupported, 422, "unsupported"),
           (ResourceExceeded, 413, "resource_exceeded"), (PlatformError, 502, "platform_error"),
@@ -272,7 +272,8 @@ class Service:
         async with self.file_locks.setdefault(id, asyncio.Lock()):
             archive = await self.provider.get(id, path, MAX_FILES)
             response = web.StreamResponse(headers={
-                "Content-Type": "application/x-tar", "X-Skipped": _skipped_header(archive.skipped)})
+                "Content-Type": "application/x-tar", "X-Skipped": _skipped_header(archive.skipped),
+                "X-Dir": "1" if archive.is_dir else "0"})
             response.content_length = len(archive.data)
             if not self.current(id, grant):
                 return _unauthorized()

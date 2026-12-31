@@ -109,6 +109,7 @@ class ExecResult:
 class Archive:
     data: bytes
     skipped: list[str]
+    is_dir: bool = False  # 取的是目录（归档内容是目录里面的东西）
 
 
 @dataclass(frozen=True)

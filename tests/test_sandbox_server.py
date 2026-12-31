@@ -178,7 +178,7 @@ def test_harness_api(tmp_path):
                 assert "secret" not in reply["error"]
             status, reply = await call("POST", data=b"{")
             assert status == 400 and not harness.packets
-            status, reply = await call("POST", json={**good, "packet": {"x": "a" * (4 << 20)}})
+            status, reply = await call("POST", json={**good, "packet": {"x": "a" * (8 << 20)}})
             assert (status, reply["kind"]) == (413, "resource_exceeded")
             big = {**good, "packet": {"x": "a" * (3 << 20)}}  # 超过一般接口的 1 MiB
             assert await call("POST", json=big) == (200, {"id": "h1"})

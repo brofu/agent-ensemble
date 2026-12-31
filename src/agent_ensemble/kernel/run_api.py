@@ -245,6 +245,7 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
                         raise Correctable(f"取不出 {path}：{body.get('error', r.status)}")
                     raise ServiceError(f"取文件时沙箱服务返回 {r.status}")
                 skipped = _skipped(r.headers.get("X-Skipped", ""))
+                is_dir = r.headers.get("X-Dir") == "1"
                 with open(directory / name, "wb") as f:
                     async for chunk in r.content.iter_chunked(1 << 20):
                         size += len(chunk)
@@ -257,7 +258,7 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
         total += size
         await asyncio.to_thread(_check_tar, directory / name)
         manifest.append({"path": path, "file": name, "size": size, "sha256": digest.hexdigest(),
-                         "skipped": skipped})
+                         "skipped": skipped, "dir": is_dir})
     return manifest
 
 

@@ -54,8 +54,7 @@ def test_draft_approve_cancel(ens, tmp_path):
     assert code == 1 and "至少需要一个验收项" in out
 
     contract = json.loads(ens("contract", "T1")[1])
-    contract["acceptance"].append(
-        {"id": "tests", "kind": "program", "description": "测试通过", "command": "pytest"})
+    contract["acceptance"].append({"id": "ok", "kind": "human", "description": "可以"})
     path = tmp_path / "c.json"
     path.write_text(json.dumps(contract))
     assert ens("contract", "T1", "--set", str(path))[0] == 0

@@ -383,15 +383,17 @@ def test_run_from_start_to_delivery(tmp_path):
             assert [p.name for p in (tmp_path / "artifacts").iterdir()] == ["run-1"]
             records = json.dumps(w.task(task), ensure_ascii=False)
             assert not any(secret in records for secret in [*tokens, KEY])
+            await w.until(lambda: w.kernel.accepting()[0]["checked"])
             shown = await w.human("GET", f"/v1/tasks/{task}")
-            assert shown["waiting_for"] == "等待验收"
+            assert shown["waiting_for"] == "等你判定人工项（ens accept / reject）"
 
-            # 验收没通过：下一次 Run 带着结果和证据
+            # 验收没通过：下一次 Run 带着结果和人的意见
             w.sb.script = idle_script
-            w.kernel.record_acceptance(task, {"a": False}, "断言失败")
+            await w.human("POST", f"/v1/tasks/{task}/review",
+                          json={"run_id": 1, "results": {"a": False}, "comment": "缺少表头"})
             await w.until(lambda: len(w.sb.packets) == 2)
             (note,) = w.sb.packets[1]["history"]
-            assert "acceptance_failed" in note and '"a": false' in note and "断言失败" in note
+            assert "acceptance_failed" in note and "[a] 不通过：d" in note and "缺少表头" in note
 
     run(main())
 

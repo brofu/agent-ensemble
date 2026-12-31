@@ -18,7 +18,8 @@
 
 - [x] 1. 内核骨架：任务、状态机、记录、命令行
 - [x] 2. 沙箱服务：统一接口、Docker 实现、出口代理
-- [ ] 3. Harness：Claude Agent SDK 和自己的工具
+- [ ] 3a. 记忆服务：保存会话
+- [ ] 3b. Harness：Claude Agent SDK 和自己的工具
 - [ ] 4. 预算和验收
 - [ ] 5. 全程联调
 

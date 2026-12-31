@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from agent_ensemble.harness import run as harness
 from agent_ensemble.memory import server as memory
 from agent_ensemble.sandbox import server as sandbox
 from agent_ensemble.sandbox.docker import DockerProvider
@@ -452,6 +453,45 @@ def test_broken_services_and_ended_runs(tmp_path):
     for w in (submit, ask):
         assert w.code == 0 and not reasons(w) and len(w.model.requests) == 1, (w.tmp.name, w.err, w.kernel.calls)
     assert report.code == 1 and len(report.kernel.of("fail")) == 4, report.err
+
+
+def test_budget_in_prompt_and_reminder_on_tool_result(tmp_path):
+    command = ("bash", {"command": "true"})
+    low = World(tmp_path, "low", lead=[("Agent", {"description": "d", "prompt": "p", "subagent_type": "worker"}),
+                                      command, SUBMIT], worker=[command, "汇报"])
+    low.kernel.replies["budget"] = [(200, {"budget_micros": 1_000_000, "spent_micros": 920_000})]
+    unknown = World(tmp_path, "unknown", lead=[command, SUBMIT])
+    unknown.kernel.replies["budget"] = [(500, {})]
+    go(low, unknown)
+    for w in (low, unknown):
+        assert w.code == 0 and w.kernel.of("submit"), w.err
+    bodies = [(r["who"], json.dumps(r["body"], ensure_ascii=False)) for r in low.model.requests]
+    assert "总共 $1.0000，开始时已花 $0.9200" in json.dumps(low.model.requests[0]["body"]["system"], ensure_ascii=False)
+    # 只提醒主 agent，一次；跌过几档只说最低的那档
+    assert not any("预算提醒" in text for who, text in bodies if who == "worker")
+    last = [text for who, text in bodies if who == "lead"][-1]
+    assert last.count("预算提醒") == 1 and "不到 10%" in last and "立即收尾" in last
+    assert "预算" not in json.dumps([r["body"] for r in unknown.model.requests], ensure_ascii=False)
+
+
+def test_budget_thresholds(monkeypatch):
+    monkeypatch.setattr(harness, "BUDGET_INTERVAL", 0)
+
+    class Balance:
+        spent = [400, 600, 700, None, 800, 950, 990]
+
+        async def budget(self):
+            spent = self.spent.pop(0)
+            return None if spent is None else (1000, spent)  # 查不到就沿用上次的
+
+    async def main():
+        run = harness.Run({n: {"key": "k", "token": "t"} for n in ("model", "kernel", "sandbox", "memory")})
+        await run.watch_budget(Balance())
+        return [await run.reminder() for _ in range(6)]
+
+    texts = asyncio.run(main())
+    assert [t.split("（")[0][-3:] if t else "" for t in texts] == ["50%", "", "", "25%", "10%", ""], texts
+    assert ["立即收尾" in t for t in texts] == [False, False, False, False, True, False]
 
 
 def test_bad_packet(tmp_path):

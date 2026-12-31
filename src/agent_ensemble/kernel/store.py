@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 3  # 表结构版本，记在 PRAGMA user_version
+VERSION = 4  # 表结构版本，记在 PRAGMA user_version
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_s INTEGER NOT NULL CHECK (timeout_s > 0),
     created_at TEXT NOT NULL,
     lead_tier TEXT NOT NULL,
-    worker_tier TEXT NOT NULL
+    worker_tier TEXT NOT NULL,
+    spent_micros INTEGER NOT NULL DEFAULT 0                    -- 已花的钱，只增不减
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

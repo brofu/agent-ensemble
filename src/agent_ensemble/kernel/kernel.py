@@ -227,6 +227,17 @@ class Kernel:
             self._move(db, task, State.WAITING, Actor.RUN, {"question": question}, run_id=run_id)
             return question_id
 
+    def record_spent(self, task_id: int, micros: int) -> None:
+        """任务累计花费，只增不减。"""
+        with self.store.write() as db:
+            db.execute("UPDATE tasks SET spent_micros = ? WHERE id = ? AND spent_micros < ?",
+                       (micros, task_id, micros))
+
+    def note(self, run_id: int, kind: str, data: dict[str, Any]) -> None:
+        """记一条不改变状态的事件。Run 结束后也能记。"""
+        with self.store.write() as db:
+            self._event(db, self.run(run_id)["task_id"], Actor.SCHEDULER, kind, data, run_id)
+
     # ---- 验收程序 ----
 
     def record_acceptance(self, task_id: int, results: dict[str, bool], evidence: Any = None) -> State:

@@ -78,7 +78,7 @@ def money(micros: int) -> str:
 def line(t: dict[str, Any]) -> str:
     reason = f"（{t['reason']}）" if t["reason"] else ""
     goal = t["contract"]["goal"].strip().splitlines()[0][:50]
-    return (f"T{t['id']}  {STATE_NAMES[t['state']]}{reason}  预算 {money(t['budget_micros'])}"
+    return (f"T{t['id']}  {STATE_NAMES[t['state']]}{reason}  花费 ${t['spent_micros'] / 1_000_000:.4f} / 预算 {money(t['budget_micros'])}"
             f"  尝试 {t['attempts_used']}/{t['max_attempts']}  {goal}")
 
 
@@ -123,8 +123,14 @@ def show(t: dict[str, Any]) -> None:
               f"结果 {OUTCOME_NAMES[r['outcome']]}{reason}")
         if r["delivery"]:
             show_delivery(r["id"], r["delivery"])
+        for e in t["events"]:
+            if e["kind"] == "partial" and e["run_id"] == r["id"]:
+                print(f"    未完成的产物：{e['data']['path']}" if "path" in e["data"]
+                      else f"    未完成的产物没能保存：{e['data']['error']}")
     print("历史")
     for e in t["events"]:
+        if e["kind"] == "partial":
+            continue
         if e["kind"] == "contract":
             what = f"契约改为第 {e['data']['version']} 版"
         elif e["kind"] == "released":

@@ -92,6 +92,15 @@ class Kernel:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
+    async def budget(self) -> tuple[int, int] | None:
+        """(预算, 已花)，单位百万分之一美元。查不到就算了。"""
+        try:
+            status, body = await self.call("GET", "/v1/run/budget", timeout=5, delays=())
+            values = body["budget_micros"], body["spent_micros"]
+        except (End, Unreachable, Unknown, KeyError):
+            return None
+        return values if status == 200 and all(type(v) is int for v in values) and values[0] > 0 else None
+
     async def fail(self, reason: str, detail: str) -> bool:
         for delay in (*DELAYS, None):
             try:

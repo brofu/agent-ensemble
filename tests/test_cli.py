@@ -23,7 +23,6 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def ens(tmp_path_factory):
     home = tmp_path_factory.mktemp("home") / "ens"
     env = {**os.environ, "ENS_HOME": str(home), "ENS_LISTEN": "127.0.0.1, 127.0.0.2"}
-    env.pop("ENS_MODEL_KEY", None)  # 本文件里的调度器不该开任何 Run
     main = [sys.executable, "-c", "from agent_ensemble.cli import main; main()"]
 
     def run(*args, stdin=""):
@@ -148,8 +147,9 @@ def test_status_shows_why_nothing_starts_and_what_was_delivered(ens, tmp_path):
         if "无法启动" in out:
             break
         time.sleep(0.2)
-    assert "正在等：调度器无法启动" in out and "ENS_MODEL_KEY" in out
-    assert "ENS_MODEL_KEY" in ens("status")[1]
+    # 没有 proxy 的管理凭证，本文件里的调度器不会开任何 Run
+    assert "正在等：调度器无法启动" in out and "proxy-admin-key" in out
+    assert "proxy-admin-key" in ens("status")[1]
 
     kernel = Kernel(ens.home / "kernel.db")
     try:

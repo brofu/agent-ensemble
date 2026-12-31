@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from agent_ensemble import cli
 from agent_ensemble.harness.run import load_packet
 from agent_ensemble.kernel import dispatcher as dispatching
 from agent_ensemble.kernel import run_api
@@ -25,14 +26,8 @@ from agent_ensemble.kernel.server import make_app
 from agent_ensemble.kernel.states import State
 
 HUMAN = "human-" + secrets.token_urlsafe(32)
-KEY = "model-key-" + secrets.token_urlsafe(16)
 CONTRACT = {"goal": "g", "acceptance": [{"id": "a", "kind": "human", "description": "d"}]}
 SUBMIT = {"summary": "做完了", "artifacts": ["/workspace/a.txt"], "known_issues": []}
-
-
-@pytest.fixture(autouse=True)
-def key(monkeypatch):
-    monkeypatch.setenv("ENS_MODEL_KEY", KEY)
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +48,19 @@ def make_tar(name, data):
         info = tarfile.TarInfo(name)
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+def make_workspace(files):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        root = tarfile.TarInfo("workspace")
+        root.type = tarfile.DIRTYPE
+        tar.addfile(root)
+        for path, data in files.items():
+            info = tarfile.TarInfo(path.lstrip("/"))
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     return out.getvalue()
 
 
@@ -149,6 +157,8 @@ class Sandbox(Service):
         if self.gate:
             await self.gate.wait()
         path = request.query["path"]
+        if path == "/workspace":
+            return web.Response(body=make_workspace(self.files))
         if path not in self.files:
             return web.json_response({"error": "路径不存在", "kind": "sandbox_error"}, status=409)
         header = {"names": self.skipped, "total": len(self.skipped), "truncated": False}
@@ -214,6 +224,63 @@ class Memory(Service):
         return web.json_response({"entries": [], "next": None})
 
 
+class Proxy(Service):
+    """假 LiteLLM：行为照真实的接口。"""
+
+    def __init__(self):
+        super().__init__()
+        self.keys: dict[str, dict] = {}
+        self.prices = {model: (1e-6, 2e-6) for model in TIERS.values()}
+        self.log: list[tuple[str, str]] = []  # (操作, key)
+
+    def app(self):
+        app = web.Application()
+        app.add_routes([
+            self.route("POST", "/key/generate", "generate_key", self.generate),
+            self.route("POST", "/key/update", "update_key", self.update),
+            self.route("POST", "/key/block", "block_key", self.block),
+            self.route("GET", "/key/info", "key_info", self.info),
+            self.route("GET", "/model/info", "model_info", self.models),
+        ])
+        return app
+
+    async def generate(self, request):
+        body = await request.json()
+        self.keys.setdefault(body["key"], {**body, "spend": 0.0, "blocked": False})  # 已存在则不改
+        return web.json_response({})
+
+    async def update(self, request):
+        body = await request.json()
+        if body["key"] not in self.keys:
+            return web.json_response({"error": "x"}, status=404)
+        self.keys[body["key"]].update(body)
+        self.log.append(("enable", body["key"]))
+        return web.json_response({})
+
+    async def block(self, request):
+        key = (await request.json())["key"]
+        if key not in self.keys:
+            return web.json_response({"error": "x"}, status=404)
+        self.keys[key]["blocked"] = True
+        self.log.append(("disable", key))
+        return web.json_response({})
+
+    async def info(self, request):
+        hashed = request.query["key"]
+        for key, record in self.keys.items():
+            if hashlib.sha256(key.encode()).hexdigest() == hashed:
+                return web.json_response({"info": {"spend": record["spend"]}})
+        return web.json_response({"error": "x"}, status=404)
+
+    async def models(self, request):
+        return web.json_response({"data": [
+            {"model_name": name, "model_info": {"input_cost_per_token": i, "output_cost_per_token": o}}
+            for name, (i, o) in self.prices.items()]})
+
+    def enabled(self):
+        return [key for key, record in self.keys.items() if not record["blocked"]]
+
+
 class Harness:
     """按运行包调用内核接口。"""
 
@@ -263,24 +330,29 @@ async def ask_script(h):
 class World:
     def __init__(self, home, **config):
         self.home, self.options = home, config
-        self.sb, self.mem = Sandbox(), Memory()
+        self.sb, self.mem, self.proxy = Sandbox(), Memory(), Proxy()
 
     async def open(self):
         self.home.mkdir(exist_ok=True)
         (self.home / "sandbox-admin-token").write_text(self.sb.admin)
         (self.home / "memory-admin-token").write_text(self.mem.admin)
+        (self.home / "proxy-admin-key").write_text(self.proxy.admin)
         self.sb_server, self.mem_server = TestServer(self.sb.app()), TestServer(self.mem.app())
+        self.proxy_server = TestServer(self.proxy.app())
         await self.sb_server.start_server()
         await self.mem_server.start_server()
+        await self.proxy_server.start_server()
         await self.boot()
 
     async def boot(self):
         """启动内核（可在停掉之后再调用，模拟重启）。"""
         options = {"interval": 0.02, "retry_base": 0.01, "linger": 0.3, "timeout": 0.25,
-                   "create_timeout": 0.25, "delete_timeout": 0.25, "stop_timeout": 3, **self.options}
+                   "create_timeout": 0.25, "delete_timeout": 0.25, "stop_timeout": 3,
+                   "spend_interval": 0.02, "spend_settle": 0.3, **self.options}
         config = dispatching.Config(
             self.home, sandbox_url=str(self.sb_server.make_url("")).rstrip("/"),
-            memory_url=str(self.mem_server.make_url("")).rstrip("/"), **options)
+            memory_url=str(self.mem_server.make_url("")).rstrip("/"),
+            proxy_url=str(self.proxy_server.make_url("")).rstrip("/"), **options)
         self.kernel = Kernel(self.home / "kernel.db")
         self.d = dispatching.Dispatcher(self.kernel, config)
         self.server = TestServer(make_app(self.kernel, HUMAN, self.d))
@@ -298,6 +370,10 @@ class World:
             task.cancel()
         await self.sb_server.close()
         await self.mem_server.close()
+        await self.proxy_server.close()
+
+    def key(self, task):
+        return self.d.proxy.key(task)
 
     def new(self, **kw):
         task = self.kernel.create_project("g", 1_000_000, **kw)
@@ -313,14 +389,15 @@ class World:
         while not condition():
             assert time.monotonic() < deadline, ("等不到", [
                 (t["id"], t["state"], self.task(t["id"])["events"][-1]["data"]) for t in self.kernel.tasks()],
-                self.d.blocked, self.sb.boxes, self.sb.harnesses, self.mem.grants)
+                self.d.blocked, self.sb.boxes, self.sb.harnesses, self.mem.grants, self.proxy.enabled())
             await asyncio.sleep(0.01)
 
     async def state(self, id, state):
         await self.until(lambda: self.task(id)["state"] == state)
 
     def clean(self):
-        return not (self.sb.boxes or self.sb.grants or self.sb.harnesses or self.mem.grants or self.d.lives)
+        return not (self.sb.boxes or self.sb.grants or self.sb.harnesses or self.mem.grants or self.d.lives
+                    or self.proxy.enabled())
 
     async def human(self, method, path, **kw):
         async with aiohttp.ClientSession() as session:
@@ -368,7 +445,13 @@ def test_run_from_start_to_delivery(tmp_path):
             assert body["resources"] == {"cpus": 2, "memory_mb": 2048, "disk_mb": 2048, "pids": 512}
             assert packet["max_output_tokens"] == 16000 and packet["history"] == []
             assert packet["lead_model"] == TIERS["strong"] and packet["contract"]["goal"] == "g"
-            assert packet["model"]["key"] == KEY and packet["sandbox"]["id"] == "sb-1"
+            key = w.key(task)
+            assert packet["model"]["key"] == key and packet["sandbox"]["id"] == "sb-1"
+            assert key.startswith("sk-ens-") and len(key) == len("sk-ens-") + 64
+            record = w.proxy.keys[key]
+            assert record["max_budget"] == 1.0 and record["metadata"] == {"task_id": task}
+            assert record["models"] == sorted([TIERS["strong"], TIERS["standard"]])
+            assert record["duration"] == f"{3600 + 86400 + 600}s" and record["blocked"]
             assert load_packet(json.dumps(packet).encode()) == packet  # 真实 harness 认得这份运行包
             tokens = [packet[n]["token"] for n in ("kernel", "sandbox", "memory")]
             assert len(set(tokens)) == 3
@@ -382,7 +465,8 @@ def test_run_from_start_to_delivery(tmp_path):
             assert item["sha256"] == hashlib.sha256(data).hexdigest() and item["skipped"]["names"] == ["link"]
             assert [p.name for p in (tmp_path / "artifacts").iterdir()] == ["run-1"]
             records = json.dumps(w.task(task), ensure_ascii=False)
-            assert not any(secret in records for secret in [*tokens, KEY])
+            assert not any(secret in records for secret in [*tokens, key])
+            assert all(key.encode() not in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
             shown = await w.human("GET", f"/v1/tasks/{task}")
             assert shown["waiting_for"] == "等待验收"
 
@@ -639,7 +723,7 @@ def test_reported_failures(tmp_path):
             await w.state(task, state)
             await w.until(w.clean)
             assert w.task(task)["reason"] == reason
-            detail = w.task(task)["events"][-1]["data"]["detail"]
+            detail = [e for e in w.task(task)["events"] if e["kind"] == "state"][-1]["data"]["detail"]
             assert detail.startswith("***") and len(detail) <= 2000
 
     async def main():
@@ -719,12 +803,20 @@ def test_an_error_in_one_task_does_not_stop_the_others(tmp_path, caplog):
     caplog.clear()
 
 
-@pytest.mark.parametrize("problem", ["key", "create_box", "list_harnesses", "memory", "token"])
+@pytest.mark.parametrize("problem", ["proxy_key", "proxy", "price", "model", "create_box", "list_harnesses",
+                                     "memory", "token"])
 def test_nothing_starts_while_something_is_missing(tmp_path, monkeypatch, problem):
     async def main():
         async with world(tmp_path) as w:
-            if problem == "key":
-                monkeypatch.delenv("ENS_MODEL_KEY")
+            prices = dict(w.proxy.prices)
+            if problem == "proxy_key":
+                (tmp_path / "proxy-admin-key").unlink()
+            elif problem == "proxy":
+                w.proxy.faults["model_info"] = ["fail"] * 1000
+            elif problem == "price":
+                w.proxy.prices[TIERS["standard"]] = (1e-6, 0)
+            elif problem == "model":
+                del w.proxy.prices[TIERS["strong"]]
             elif problem == "create_box":
                 w.sb.faults["list_boxes"] = ["fail"] * 1000
             elif problem == "list_harnesses":
@@ -738,8 +830,12 @@ def test_nothing_starts_while_something_is_missing(tmp_path, monkeypatch, proble
             await asyncio.sleep(0.1)
             assert w.task(task)["state"] == State.READY and not w.task(task)["runs"]
             assert "无法启动" in (await w.human("GET", f"/v1/tasks/{task}"))["waiting_for"]
-            assert w.sb.admin not in w.d.blocked and w.mem.admin not in w.d.blocked
-            monkeypatch.setenv("ENS_MODEL_KEY", KEY)
+            assert not any(s.admin in w.d.blocked for s in (w.sb, w.mem, w.proxy))
+            if problem in ("price", "model"):
+                assert TIERS["standard" if problem == "price" else "strong"] in w.d.blocked
+            (tmp_path / "proxy-admin-key").write_text(w.proxy.admin)
+            w.proxy.prices = prices
+            w.proxy.faults.clear()
             w.sb.faults.clear()
             w.mem.faults.clear()
             (tmp_path / "memory-admin-token").write_text(w.mem.admin)
@@ -807,14 +903,14 @@ def test_cleanup_is_retried_until_it_succeeds(tmp_path):
 
 OPERATIONS = ("list_boxes", "create_box", "put_box_grant", "delete_box_grant", "delete_box", "get_files",
               "create_harness", "list_harnesses", "delete_harness", "put_mem_grant", "delete_mem_grant",
-              "mem_entries")
+              "mem_entries", "model_info", "generate_key", "update_key", "block_key", "key_info")
 
 
 def test_fault_injection_leaves_nothing_and_never_wedges(tmp_path):
     """每个外部调用依次失败、回复丢失、超时后才生效。"""
     async def one(operation, mode, cancel):
         async with world(tmp_path / f"{operation}-{mode}-{cancel}") as w:
-            service = w.mem if "mem" in operation else w.sb
+            service = w.mem if "mem" in operation else w.proxy if operation.endswith(("_key", "_info")) else w.sb
             service.faults[operation] = [mode]
             if cancel:
                 w.sb.script = idle_script
@@ -832,9 +928,142 @@ def test_fault_injection_leaves_nothing_and_never_wedges(tmp_path):
 
     async def main():
         cases = [(o, m, False) for o in OPERATIONS for m in ("fail", "lost", "late")]
-        cases += [(o, m, True) for o in ("delete_box", "delete_harness", "delete_mem_grant", "list_boxes")
+        cases += [(o, m, True) for o in ("delete_box", "delete_harness", "delete_mem_grant", "list_boxes",
+                                         "block_key")
                   for m in ("fail", "late")]
         for start in range(0, len(cases), 11):
             await asyncio.gather(*(one(*case) for case in cases[start:start + 11]))
 
     asyncio.run(asyncio.wait_for(main(), 40))
+
+
+def test_key_is_reused_by_retries_and_disabled_between_them(tmp_path):
+    async def main():
+        async with world(tmp_path) as w:
+            w.proxy.faults["block_key"] = ["fail"] * 5
+
+            async def script(h):
+                record = w.proxy.keys[h.packet["model"]["key"]]
+                assert not record["blocked"]
+                record["spend"] += 0.25
+                return 3 if len(w.sb.packets) == 1 else await submit_script(h)
+
+            w.sb.script = script
+            task = w.new()
+            await w.state(task, State.ACCEPTING)
+            await w.until(w.clean)
+            key = w.key(task)
+            assert [p["model"]["key"] for p in w.sb.packets] == [key, key] and list(w.proxy.keys) == [key]
+            # 旧 Run 停用成功（重试过）之后才启用给新 Run
+            assert [what for what, _ in w.proxy.log] == ["enable", "disable", "enable", "disable"]
+            await w.until(lambda: w.task(task)["spent_micros"] == 500_000)
+            assert w.proxy.keys[key]["spend"] == 0.5
+
+    run(main())
+
+
+def test_new_run_waits_for_the_old_one_to_be_cleaned(tmp_path):
+    async def main():
+        async with world(tmp_path) as w:
+            w.proxy.faults["block_key"] = ["fail"] * 1000
+
+            async def script(h):
+                return 3
+
+            w.sb.script = script
+            task = w.new(max_attempts=2)
+            await w.until(lambda: w.task(task)["state"] == State.READY and w.task(task)["runs"])
+            await asyncio.sleep(0.2)
+            assert len(w.task(task)["runs"]) == 1 and "清理完" in w.d.waiting_for(w.task(task))
+            w.proxy.faults.clear()
+            await w.state(task, State.FAILED)
+            await w.until(w.clean)
+
+    run(main())
+
+
+def test_restart_disables_keys_left_enabled(tmp_path):
+    async def main():
+        async with world(tmp_path) as w:
+            task = w.new()
+            await w.state(task, State.ACCEPTING)
+            await w.until(w.clean)
+            await w.shutdown()
+            w.proxy.keys[w.key(task)].update(blocked=False, spend=0.125)  # 停用前内核就没了
+            w.proxy.faults["block_key"] = ["fail"] * 3
+            await w.boot()
+            await w.until(lambda: w.clean() and w.task(task)["spent_micros"] == 125_000)
+
+    run(main())
+
+
+def test_spending_is_tracked_and_shown(tmp_path, caplog):
+    async def main():
+        async with world(tmp_path) as w:
+            seen, go = [], asyncio.Event()
+
+            async def script(h):
+                w.proxy.faults["key_info"] = ["fail"] * 3  # 读不到只记警告
+                w.proxy.keys[h.packet["model"]["key"]]["spend"] = 0.0123
+                await go.wait()
+                seen.append(await h.call("GET", "/v1/run/budget"))
+                return await submit_script(h)
+
+            w.sb.script = script
+            task = w.new()
+            await w.until(lambda: w.task(task)["spent_micros"] == 12_300)
+            go.set()
+            await w.state(task, State.ACCEPTING)
+            assert seen == [(200, {"budget_micros": 1_000_000, "spent_micros": 12_300})]
+            record = w.proxy.keys[w.key(task)]
+            record["spend"] = 0.02  # Run 结束后才入账
+            await w.until(lambda: w.task(task)["spent_micros"] == 20_000)
+            record["spend"] = 0.001  # 只增不减
+            await w.until(lambda: not w.d.metered)
+            shown = await w.human("GET", f"/v1/tasks/{task}")
+            assert shown["spent_micros"] == 20_000
+            assert "花费 $0.0200 / 预算 $1.00" in cli.line(shown)
+
+    run(main())
+    assert any("读花费失败" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("case", ["kept", "empty", "too_big", "unreadable"])
+def test_unfinished_work_is_kept_when_the_budget_runs_out(tmp_path, monkeypatch, capsys, case):
+    async def main():
+        async with world(tmp_path) as w:
+            if case == "empty":
+                w.sb.files = {}
+            if case == "too_big":
+                monkeypatch.setattr(run_api, "MAX_TOTAL", 100)
+
+            async def script(h):
+                if case == "unreadable":
+                    w.sb.faults["get_files"] = ["fail"]
+                await h.call("POST", "/v1/run/fail", json={"reason": "budget_exhausted", "detail": "x"})
+                return 0
+
+            w.sb.script = script
+            task = w.new()
+            await w.state(task, State.FAILED)
+            await w.until(w.clean)
+            directory = tmp_path / "artifacts" / "run-1-partial"
+            notes = [e["data"] for e in w.task(task)["events"] if e["kind"] == "partial"]
+            cli.show(await w.human("GET", f"/v1/tasks/{task}"))
+            out = capsys.readouterr().out
+            if case == "kept":
+                (item,) = json.loads((directory / "manifest.json").read_text())["artifacts"]
+                assert item["path"] == "/workspace"
+                with tarfile.open(directory / item["file"]) as tar:
+                    assert "workspace/a.txt" in tar.getnames()
+                assert notes == [{"path": str(directory)}] and f"未完成的产物：{directory}" in out
+            else:
+                assert not directory.exists() and w.sb.seen.count("get_files") == 1
+                if case == "empty":
+                    assert not notes
+                else:
+                    assert len(notes) == 1 and "没能保存" in out, notes
+            artifacts = tmp_path / "artifacts"
+            assert not list(artifacts.glob(".tmp*"))
+
+    run(main())

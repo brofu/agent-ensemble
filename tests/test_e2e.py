@@ -1,4 +1,4 @@
-"""全程联调：三个服务各自是独立进程，harness 和沙箱是真容器，只有模型是假的。"""
+"""全程联调：三个服务各自是独立进程，harness、沙箱、LiteLLM 和 Postgres 是真容器，只有上游模型是假的。"""
 
 import asyncio
 import contextlib
@@ -14,13 +14,13 @@ import tarfile
 import time
 
 import pytest
-from aiohttp.test_utils import TestServer
 
-from fake_model import Model, Wait
+from agent_ensemble.kernel.proxy import Proxy
+from fake_model import Wait
+from litellm_stack import llm  # noqa: F401  fixture
 from test_harness_container import cmdlines, docker, images, names  # noqa: F401  fixture
 
 pytestmark = pytest.mark.docker
-KEY = "sk-e2e-" + secrets.token_hex(16)
 WRITE = ("bash", {"command": "mkdir -p out && echo hi > out/a.txt && id -u"})
 SUBMIT = ("submit", {"summary": "做好了", "artifacts": ["/workspace/out"]})
 CONTRACT = {"goal": "写一个文件", "acceptance": [
@@ -34,21 +34,22 @@ def free_port() -> int:
 
 
 class World:
-    def __init__(self, home, scope, network):
-        self.home, self.network, self.scope = home, network, scope
-        self.model = Model()
+    def __init__(self, home, scope, network, llm):
+        self.home, self.network, self.scope, self.llm = home, network, scope, llm
+        self.model = llm.upstream
+        self.model.steps, self.model.requests = {}, []
         self.procs = {}
 
     async def __aenter__(self):
         docker("network", "create", "--internal", self.network)
         gateway = json.loads(docker("network", "inspect", self.network))[0]["IPAM"]["Config"][0]["Gateway"]
-        self.server = TestServer(self.model.app(), host=gateway)
-        await self.server.start_server()
+        docker("network", "connect", self.network, self.llm.proxy)  # harness 按容器名访问它
+        (self.home / "proxy-admin-key").write_text(self.llm.admin)
         ports = {n: free_port() for n in ("kernel", "sandbox", "memory")}
         self.env = {**os.environ, "ENS_HOME": str(self.home), "ENS_LISTEN": f"127.0.0.1,{gateway}",
                     "ENS_HARNESS_NETWORK": self.network, "ENS_HARNESS_SCOPE": self.scope,
-                    "ENS_MODEL_KEY": KEY,
-                    "ENS_HARNESS_MODEL_URL": str(self.server.make_url("")).rstrip("/"),
+                    "ENS_PROXY_URL": self.llm.url,
+                    "ENS_HARNESS_MODEL_URL": f"http://{self.llm.proxy}:4000",
                     "ENS_SANDBOX_URL": f"http://127.0.0.1:{ports['sandbox']}",
                     "ENS_MEMORY_URL": f"http://127.0.0.1:{ports['memory']}"}
         for name, port in ports.items():
@@ -64,7 +65,7 @@ class World:
                 self.procs[name].terminate()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.procs[name].wait(), 45)
-        await self.server.close()
+        docker("network", "disconnect", "-f", self.network, self.llm.proxy, check=False)
         if exc[0]:
             print((self.home / "log").read_text()[-6000:])
 
@@ -100,10 +101,10 @@ class World:
             await asyncio.sleep(0.2)
         return value
 
-    async def task(self, *lead):
+    async def task(self, *lead, budget="1"):
         """新建并批准一个任务。"""
         self.model.steps["lead"], self.model.requests = list(lead), []
-        id = re.search(r"T\d+", await self.ens("new", "写一个文件", "--budget", "1"))[0]
+        id = re.search(r"T\d+", await self.ens("new", "写一个文件", "--budget", budget))[0]
         await self.ens("contract", id, "--set", "-", stdin=json.dumps(CONTRACT))
         await self.ens("approve", id, "--yes")
         return id
@@ -138,15 +139,18 @@ class World:
             return not self.harnesses() and not self.sandboxes()
         await self.until(check, 60)
 
+    def key(self, task_id):
+        return Proxy(self.llm.url, self.home, self.kernel_instance()).key(task_id)
+
     def lead_system(self, index):
         lead = [r for r in self.model.requests if r["who"] == "lead"]
         return json.dumps(lead[index]["body"]["system"], ensure_ascii=False)
 
 
 def scenario(coroutine_function):
-    def test(tmp_path, names):  # noqa: F811
+    def test(tmp_path, names, llm):  # noqa: F811
         async def main():
-            async with World(tmp_path, *names) as w:
+            async with World(tmp_path, *names, llm) as w:
                 await coroutine_function(w)
                 await w.clean()
         asyncio.run(main())
@@ -168,10 +172,14 @@ async def test_ask_answer_and_deliver(w):
         name = next(n for n in tar.getnames() if n.endswith("a.txt"))
         assert io.TextIOWrapper(tar.extractfile(name)).read() == "hi\n"
     await w.clean()
-    # 模型 key 不出现在命令行、容器配置、日志，也不落到内核的库和产物里
+    # 任务的 key 不出现在命令行、容器配置、日志，也不落到内核的库和产物里
+    key = w.key(1)
     stored = [p.read_bytes().decode("utf-8", "replace") for p in w.home.rglob("*") if p.is_file()]
-    assert not any(KEY in t for t in texts + stored)
-    assert KEY in json.dumps(w.model.requests[0]["headers"])
+    assert not any(key in t for t in [*texts, *stored, docker("logs", w.llm.proxy)])
+    # 请求经过了 LiteLLM：上游看到的是上游 key
+    headers = json.dumps(w.model.requests[0]["headers"])
+    assert w.llm.upstream_key in headers and key not in headers
+    assert w.llm.key_info(key)["blocked"]
 
 
 @scenario
@@ -235,3 +243,35 @@ async def test_cancel_during_submit(w):
     await w.clean()
     assert "待验收" not in out
     assert not list((w.home / "artifacts").iterdir())
+
+
+@scenario
+async def test_budget_runs_out(w):
+    price = 1000 * 4e-6 + 10000 * 2e-5  # 主模型每个请求的花费（美元）
+    old, w.model.usage = w.model.usage, {"input_tokens": 1000, "output_tokens": 10000}
+    try:
+        id = await w.task(*[WRITE] * 10, budget="0.5")
+        out = await w.shows(id, "budget_exhausted", 90)
+        assert "失败" in out and "尝试 1/3" in out, out
+
+        async def settled():
+            out = await w.ens("status", id)
+            spent = float(re.search(r"花费 \$([\d.]+)", out)[1])
+            return out if "未完成的产物：" in out and spent >= 0.5 else None
+        out = await w.until(settled)
+    finally:
+        w.model.usage = old
+    directory = w.home / "artifacts/run-1-partial"
+    assert f"未完成的产物：{directory}" in out, out
+    (item,) = json.loads((directory / "manifest.json").read_text())["artifacts"]
+    with tarfile.open(directory / item["file"]) as tar:
+        name = next(n for n in tar.getnames() if n.endswith("out/a.txt"))
+        assert io.TextIOWrapper(tar.extractfile(name)).read() == "hi\n"
+    await w.clean()
+
+    async def blocked():
+        return w.llm.key_info(w.key(1))["blocked"]
+    await w.until(blocked)
+    await asyncio.sleep(12)  # 等花费全部入账
+    spend = w.llm.key_info(w.key(1))["spend"]
+    assert 0.5 <= spend <= 0.5 + price, spend

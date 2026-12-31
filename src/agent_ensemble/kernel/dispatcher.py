@@ -23,7 +23,8 @@ from typing import Any
 import aiohttp
 
 from .kernel import Kernel
-from .profiles import PROFILES
+from .profiles import PROFILES, TIERS
+from .proxy import Proxy, ServiceError
 from .states import Reason, State
 
 log = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class Config:
     home: Path
     sandbox_url: str = "http://127.0.0.1:8701"
     memory_url: str = "http://127.0.0.1:8702"
+    proxy_url: str = "http://127.0.0.1:4000"
     # 交给 harness 的地址
     harness_kernel_url: str = "http://127.0.0.1:8700"
     harness_sandbox_url: str = "http://127.0.0.1:8701"
@@ -54,27 +56,22 @@ class Config:
     create_timeout: float = 180
     delete_timeout: float = 40  # 停 harness 要先等 10 秒
     stop_timeout: float = 30
+    spend_interval: float = 5  # 读花费的间隔
+    spend_settle: float = 30  # Run 结束后继续读这么久（花费入账有延迟）
 
     @classmethod
     def from_env(cls, home: Path, env: Mapping[str, str] = os.environ) -> Config:
         c = cls(home)
         c.sandbox_url = env.get("ENS_SANDBOX_URL", c.sandbox_url)
         c.memory_url = env.get("ENS_MEMORY_URL", c.memory_url)
+        c.proxy_url = env.get("ENS_PROXY_URL", c.proxy_url)
         c.harness_sandbox_url, c.harness_memory_url = c.sandbox_url, c.memory_url
+        c.harness_model_url = c.proxy_url
         for name in ("kernel", "sandbox", "memory", "model"):
             if url := env.get(f"ENS_HARNESS_{name.upper()}_URL"):
                 setattr(c, f"harness_{name}_url", url)
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
         return c
-
-
-def model_key(task: dict[str, Any]) -> str | None:
-    """这个任务调用模型用的 key。下一步换成按任务申请。"""
-    return os.environ.get("ENS_MODEL_KEY")
-
-
-class ServiceError(Exception):
-    """调用外部服务失败。消息里只有服务名和状态码。"""
 
 
 @dataclass(eq=False)
@@ -92,6 +89,7 @@ class Live:
     harness_id: str = ""
     model_key: str = ""
     submitting: bool = False
+    collected: bool = False  # 未完成的产物已经尝试取过
     doomed: str = ""  # 启动失败的原因，记下来直到 Run 结束
     start: asyncio.Task | None = None
     cleanup: asyncio.Task | None = None
@@ -122,16 +120,22 @@ class Dispatcher:
         self.session: aiohttp.ClientSession | None = None
         self.sweeping: dict[str, asyncio.Task] = {}
         self.loop_task: asyncio.Task | None = None
+        self.proxy = Proxy(config.proxy_url, config.home, kernel.instance, config.timeout)
+        self.metered: dict[int, float] = {}  # 任务 -> 读花费读到什么时候
+        self.meter_task: asyncio.Task | None = None
+        self.next_meter = 0.0
+        self.stale: set[int] = set()  # 上次内核可能没来得及停用 key 的任务
 
     # ---- 启停 ----
 
     async def start(self) -> None:
-        self.session = aiohttp.ClientSession()
+        self.session = self.proxy.session = aiohttp.ClientSession()
+        self._find_stale()
         for path in (self.config.home / "artifacts").glob(".tmp-*"):
             shutil.rmtree(path, ignore_errors=True)
         # 上次没结束的 Run 一律结束。它们的沙箱、harness 和会话凭证随后照常清理
         for run in self.kernel.open_runs():
-            live = self.lives[run["id"]] = Live(run["id"], run["task_id"], self.name(run["id"]))
+            live = self.lives[run["id"]] = self._live(run["id"], run["task_id"])
             self._abort(live, Reason.CRASHED, "内核重启")
         self.loop_task = asyncio.create_task(self._loop())
 
@@ -150,6 +154,9 @@ class Dispatcher:
             if pending:
                 log.warning("停止时还有 %d 项没清理完，下次启动时继续", len(pending))
                 await asyncio.wait(pending)
+        if self.meter_task:
+            self.meter_task.cancel()
+            await asyncio.wait({self.meter_task})
         for live in self.lives.values():
             if live.start and not live.start.done():
                 live.start.cancel()
@@ -171,7 +178,8 @@ class Dispatcher:
                 self._check(live)
             except Exception:
                 log.exception("检查 Run %s 出错", live.run_id)
-        for step in (self._observe, self._schedule):
+        self._meter()
+        for step in (self._disable_stale, self._observe, self._schedule):
             try:
                 await step()
             except ServiceError as e:
@@ -181,6 +189,48 @@ class Dispatcher:
 
     def name(self, run_id: int) -> str:
         return f"run-{self.kernel.instance}-{run_id}"
+
+    def _live(self, run_id: int, task_id: int) -> Live:
+        return Live(run_id, task_id, self.name(run_id), model_key=self.proxy.key(task_id))
+
+    # ---- 花费和停用遗留的 key ----
+
+    def _find_stale(self) -> None:
+        """最近结束过 Run 的任务：重启前的清理可能没做完，停用 key，花费也再读一阵。"""
+        for task in self.kernel.tasks():
+            runs = self.kernel.task(task["id"])["runs"]
+            horizon = task["timeout_s"] + self.config.wait_max + self.config.margin
+            if runs and runs[-1]["ended_at"] and _since(runs[-1]["ended_at"]) < horizon:
+                self.stale.add(task["id"])
+                self.metered[task["id"]] = time.monotonic() + self.config.spend_settle
+
+    async def _disable_stale(self) -> None:
+        for task_id in list(self.stale):
+            await self.proxy.disable(self.kernel.task(task_id))
+            self.stale.discard(task_id)
+
+    def _meter(self) -> None:
+        now = time.monotonic()
+        for run in self.kernel.open_runs():
+            self.metered[run["task_id"]] = now + self.config.spend_settle
+        if now >= self.next_meter and self.metered and (not self.meter_task or self.meter_task.done()):
+            self.next_meter = now + self.config.spend_interval
+            self.meter_task = asyncio.create_task(self._read_spent())
+
+    async def _read_spent(self) -> None:
+        """另起任务读，proxy 慢或坏了不耽误调度。"""
+        for task_id, until in list(self.metered.items()):
+            last = time.monotonic() >= until
+            try:
+                spent = await self.proxy.spent({"id": task_id})
+                if spent is not None:
+                    self.kernel.record_spent(task_id, spent)
+            except Exception as e:
+                log.warning("任务 %s 读花费失败：%s", task_id,
+                            e if isinstance(e, ServiceError) else type(e).__name__)
+                continue
+            if last and self.metered.get(task_id) == until:
+                del self.metered[task_id]
 
     # ---- 调用外部服务 ----
 
@@ -302,7 +352,10 @@ class Dispatcher:
     # ---- 清理 ----
 
     async def _cleanup(self, live: Live) -> None:
-        """回收三种凭证、销毁沙箱、停掉 harness，失败就重试到成功。"""
+        """回收凭证、停用模型 key、销毁沙箱、停掉 harness，失败就重试到成功。
+
+        额度用完的 Run 在销毁沙箱前先把 /workspace 存下来。
+        """
         if live.start:
             await asyncio.wait({live.start})  # 启动途中的请求做完了才知道建了什么
         grant = f"/v1/sandboxes/{live.sandbox_id}/grant" if live.sandbox_id else ""
@@ -318,6 +371,9 @@ class Dispatcher:
         async def revoke() -> None:
             if grant:
                 await self.call("sandbox", "DELETE", grant)
+
+        async def key() -> None:
+            await self.proxy.disable({"id": live.task_id})
 
         async def sandbox() -> None:
             await remove("sandboxes", live.sandbox_id)
@@ -339,7 +395,9 @@ class Dispatcher:
                     left.append(step)
             return left
 
-        steps = await attempt([revoke, sandbox])
+        steps = await attempt([revoke, key])
+        await self._keep_partial(live)
+        steps += await attempt([sandbox])
         if self.kernel.run(live.run_id)["outcome"] == "submitted" and live.harness_id:
             await self._linger(live.harness_id)  # 让 harness 把会话送完
         steps += [harness, memory]
@@ -349,6 +407,21 @@ class Dispatcher:
             delay = min(delay * 2, 30)
         del self.lives[live.run_id]
         self.wake.set()
+
+    async def _keep_partial(self, live: Live) -> None:
+        """尽力而为：取不出来只记一条事件，不重试。空目录不存。"""
+        run = self.kernel.run(live.run_id)
+        if live.collected or not live.sandbox_id \
+                or (run["outcome"], run["reason"]) != ("failed", Reason.BUDGET_EXHAUSTED):
+            return
+        live.collected = True
+        from .run_api import Correctable, keep_workspace  # run_api 依赖本模块
+        try:
+            if path := await keep_workspace(self, live):
+                self.kernel.note(live.run_id, "partial", {"path": str(path)})
+        except Exception as e:
+            why = str(e) if isinstance(e, (ServiceError, Correctable)) else type(e).__name__
+            self.kernel.note(live.run_id, "partial", {"error": live.scrub(why)[:DETAIL_LIMIT]})
 
     async def _linger(self, harness_id: str) -> None:
         deadline = time.monotonic() + self.config.linger
@@ -390,23 +463,28 @@ class Dispatcher:
             return "已答复，等待恢复"
         if remaining := self.backoff(task):
             return f"上次失败，约 {remaining:.0f} 秒后重试"
+        if any(live.task_id == task["id"] for live in self.lives.values()) or task["id"] in self.stale:
+            return "等上一次执行的环境清理完"
         if len(runs) >= self.config.max_runs:
             return f"等空闲名额（同时最多 {self.config.max_runs} 个 Run）"
         return f"调度器无法启动：{self.blocked}" if self.blocked else "等待调度"
 
-    async def _available(self) -> None:
+    async def _available(self, tasks: list[dict[str, Any]]) -> None:
+        await self.proxy.check_models({TIERS[t[k]] for t in tasks for k in ("lead_tier", "worker_tier")})
         await self.call("sandbox", "GET", "/v1/sandboxes")
         await self.call("sandbox", "GET", "/v1/harnesses")
         await self.call("memory", "GET", "/v1/runs/ens-health/entries?limit=1")
 
     async def _schedule(self) -> None:
+        # 旧 Run 清理完（含停用 key）才开新的，迟到的停用误伤不到新 Run
+        cleaning = self.stale | {live.task_id for live in self.lives.values()}
         ready = [t for t in self.kernel.tasks() if t["state"] == State.READY]
         open_runs = {run["task_id"]: run["id"] for run in self.kernel.open_runs()}
         fresh = []
         for task in ready:
             try:
                 if (run_id := open_runs.get(task["id"])) is None:
-                    if not self.backoff(task):
+                    if task["id"] not in cleaning and not self.backoff(task):
                         fresh.append(task)
                 elif run_id in self.lives:
                     self.kernel.start_run(task["id"])  # 已答复、Run 还在，直接恢复
@@ -420,9 +498,7 @@ class Dispatcher:
         if len(open_runs) >= self.config.max_runs:
             return
         try:
-            if not all(model_key(t) for t in fresh):
-                raise ServiceError("没有模型 key，请设置 ENS_MODEL_KEY 后重启内核")
-            await self._available()
+            await self._available(fresh)
         except ServiceError as e:
             self.blocked = str(e)
             return
@@ -436,7 +512,8 @@ class Dispatcher:
                     continue
                 history = self._history(task)
                 run_id = self.kernel.start_run(task["id"])
-                live = self.lives[run_id] = Live(run_id, task["id"], self.name(run_id))
+                live = self.lives[run_id] = self._live(run_id, task["id"])
+                self.metered[task["id"]] = time.monotonic() + self.config.spend_settle
                 live.start = asyncio.create_task(self._launch(live, task, history))
             except Exception:
                 log.exception("任务 %s 开始失败", task["id"])
@@ -449,7 +526,6 @@ class Dispatcher:
         try:
             profile, config = PROFILES[task["profile"]], self.config
             lifetime = min(task["timeout_s"] + config.wait_max + config.margin, MAX_LIFETIME)
-            live.model_key = model_key(task) or ""
             step = "创建沙箱"
             box = await self.call("sandbox", "POST", "/v1/sandboxes", timeout=config.create_timeout, body={
                 "run_id": live.name, "image": profile.image, "resources": asdict(profile.resources),
@@ -467,8 +543,12 @@ class Dispatcher:
                                  live.session_token, live.expires_at)
             if not self._alive(live):
                 return
-            step = "启动 harness"
+            step = "启用模型 key"
             run = self.kernel.run(live.run_id)
+            await self.proxy.enable(task, (run["lead_model"], run["worker_model"]), lifetime)
+            if not self._alive(live):
+                return
+            step = "启动 harness"
             self.tokens[hashlib.sha256(live.kernel_token.encode()).digest()] = live.run_id
             packet = {
                 "run_id": live.name, "contract": task["contract"], "profile": task["profile"],

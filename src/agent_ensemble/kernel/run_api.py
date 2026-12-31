@@ -142,6 +142,13 @@ async def fail(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.
     return web.json_response({})
 
 
+@routes.get(PREFIX + "budget")
+@run_only
+async def budget(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    task = dispatcher.kernel.task(live.task_id)
+    return web.json_response({k: task[k] for k in ("budget_micros", "spent_micros")})
+
+
 # ---- 提交 ----
 
 
@@ -220,6 +227,28 @@ async def _regrant(dispatcher: Dispatcher, live: Live, token: str) -> None:
     if not dispatcher.kernel.run(live.run_id)["ended_at"]:
         await dispatcher.put_grant(f"/v1/sandboxes/{live.sandbox_id}/grant", "sandbox",
                                    token, live.expires_at)
+
+
+async def keep_workspace(dispatcher: Dispatcher, live: Live) -> Path | None:
+    """把整个 /workspace 存为未完成的产物，格式同正式产物。空的不存，返回 None。"""
+    root = dispatcher.config.home / "artifacts"
+    tmp = root / f".tmp-run-{live.run_id}-{secrets.token_hex(4)}"
+    final = root / f"run-{live.run_id}-partial"
+    try:
+        tmp.mkdir(parents=True, mode=0o700)
+        manifest = await _collect(dispatcher, live, ["/workspace"], tmp)
+        with tarfile.open(tmp / manifest[0]["file"], "r:") as tar:
+            if all(member.isdir() for member in tar):
+                return None
+        (tmp / "manifest.json").write_text(json.dumps(
+            {"summary": "额度用完时的未完成产物", "known_issues": [], "artifacts": manifest},
+            ensure_ascii=False, indent=2))
+        if final.exists():  # 换过内核库、编号重复时留下的旧产物
+            final.rename(final.with_name(f"{final.name}.old-{secrets.token_hex(4)}"))
+        tmp.rename(final)
+        return final
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directory: Path) -> list[dict]:

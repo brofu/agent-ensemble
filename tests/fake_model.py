@@ -35,6 +35,7 @@ class Model:
         self.steps = {"lead": list(lead), "worker": list(worker)}
         self.requests = []  # {"who", "body", "headers"}
         self.count = 0
+        self.usage = {"input_tokens": 10, "output_tokens": 5}  # 每个回复上报的用量，决定花费
 
     def app(self):
         app = web.Application(client_max_size=1 << 28)
@@ -89,7 +90,7 @@ class Model:
 
     async def stream(self, request, model, content, stop):
         self.count += 1
-        usage = {"input_tokens": 10, "output_tokens": 5}
+        usage = dict(self.usage)
         message = {"id": f"msg_{self.count}", "type": "message", "role": "assistant", "model": model,
                    "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
         response = web.StreamResponse(headers={"content-type": "text/event-stream"})

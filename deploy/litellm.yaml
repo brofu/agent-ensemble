@@ -1,0 +1,12 @@
+# LLM Proxy（LiteLLM）。型号与 kernel/profiles.py 的 TIERS 一致。
+# 环境变量：ANTHROPIC_API_KEY 是上游 key；ANTHROPIC_API_BASE 可换上游地址（不设则用官方）。
+# 管理凭证和数据库用 LITELLM_MASTER_KEY、DATABASE_URL 给出。
+model_list:
+  - model_name: claude-opus-5-6
+    litellm_params: {model: anthropic/claude-opus-5-6, api_key: os.environ/ANTHROPIC_API_KEY, api_base: os.environ/ANTHROPIC_API_BASE}
+  - model_name: claude-sonnet-5-6
+    litellm_params: {model: anthropic/claude-sonnet-5-6, api_key: os.environ/ANTHROPIC_API_KEY, api_base: os.environ/ANTHROPIC_API_BASE}
+  - model_name: claude-haiku-5-5
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, api_base: os.environ/ANTHROPIC_API_BASE}
+litellm_settings:
+  num_retries: 0

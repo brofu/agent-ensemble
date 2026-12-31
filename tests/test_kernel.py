@@ -244,7 +244,7 @@ def test_reopen_can_change_tiers_without_rewriting_old_runs(k, ready):
     assert models(k, ready) == [old, (TIERS["strong"], TIERS["light"])]
 
 
-@pytest.mark.parametrize("version", [0, 1, 3])
+@pytest.mark.parametrize("version", [0, 1, 2, 4])
 def test_database_of_another_version_is_refused_untouched(tmp_path, version):
     path = tmp_path / "old.db"
     db = sqlite3.connect(path)
@@ -262,5 +262,5 @@ def test_empty_database_file_is_initialised(tmp_path):
     path = tmp_path / "empty.db"
     path.touch()
     kernel = Kernel(path)
-    assert kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 3
     kernel.store.close()

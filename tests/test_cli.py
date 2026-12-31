@@ -22,7 +22,8 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 @pytest.fixture(scope="module")
 def ens(tmp_path_factory):
     home = tmp_path_factory.mktemp("home") / "ens"
-    env = {**os.environ, "ENS_HOME": str(home)}
+    env = {**os.environ, "ENS_HOME": str(home), "ENS_LISTEN": "127.0.0.1, 127.0.0.2"}
+    env.pop("ENS_MODEL_KEY", None)  # 本文件里的调度器不该开任何 Run
     main = [sys.executable, "-c", "from agent_ensemble.cli import main; main()"]
 
     def run(*args, stdin=""):
@@ -131,6 +132,42 @@ def test_model_tiers_and_runs(ens, tmp_path):
     assert "主模型 strong，干活模型 light" in out
     assert f"主模型 {TIERS['light']}，干活模型 {TIERS['standard']}，结果 失败（" in out
     assert f"主模型 {TIERS['strong']}，干活模型 {TIERS['light']}，结果 未结束" in out
+
+
+def test_status_shows_why_nothing_starts_and_what_was_delivered(ens, tmp_path):
+    task = ens("new", "交付", "--budget", "5")[1].split()[0]
+    number = int(task.removeprefix("T"))
+    contract = json.loads(ens("contract", task)[1])
+    contract["acceptance"].append({"id": "ok", "kind": "human", "description": "可以"})
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(contract))
+    ens("contract", task, "--set", str(path))
+    assert ens("approve", task, "--yes")[0] == 0
+    for _ in range(50):
+        out = ens("status", task)[1]
+        if "无法启动" in out:
+            break
+        time.sleep(0.2)
+    assert "正在等：调度器无法启动" in out and "ENS_MODEL_KEY" in out
+    assert "ENS_MODEL_KEY" in ens("status")[1]
+
+    kernel = Kernel(ens.home / "kernel.db")
+    try:
+        run = kernel.start_run(number)
+        item = {"path": "/workspace/报告.md", "file": "001.tar", "size": 2048, "sha256": "ab" * 32,
+                "skipped": {"names": ["x"], "total": 1, "truncated": False}}
+        kernel.submit(run, {"summary": "做完了", "known_issues": ["没测"], "artifacts": [item]})
+    finally:
+        kernel.store.close()
+    out = ens("status", task)[1]
+    assert "正在等：等待验收" in out and "遗留问题：没测" in out
+    assert f"产物 /workspace/报告.md -> {ens.home}/artifacts/run-{run}/001.tar（2.0 KiB" in out
+    assert "跳过 1 项" in out
+    # 第二个监听地址也通
+    token = (ens.home / "token").read_text()
+    request = urllib.request.Request(f"http://127.0.0.2:{cli.PORT}/v1/tasks",
+                                     headers={"Authorization": f"Bearer {token}"})
+    assert OPENER.open(request).status == 200
 
 
 def test_serve_refuses_an_old_database(tmp_path):

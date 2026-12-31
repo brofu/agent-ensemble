@@ -1,0 +1,274 @@
+"""给执行者（harness）的接口：提交、提问、取答复、报告失败。
+
+身份由 Run 凭证决定，与人的凭证互不通用。请求内容来自模型，不可信。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import logging
+import secrets
+import shutil
+import tarfile
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from ..http_util import bearer, error, json_body, unauthorized
+from ..sandbox.provider import ResourceExceeded, workspace_path
+from .dispatcher import DETAIL_LIMIT, Dispatcher, Live, ServiceError
+from .kernel import Conflict, NotFound
+from .states import IllegalTransition, Reason, State
+
+log = logging.getLogger(__name__)
+
+DISPATCHER = web.AppKey("dispatcher", Dispatcher)
+PREFIX = "/v1/run/"
+MAX_ARTIFACTS = 100
+MAX_TOTAL = 1 << 30
+MAX_QUESTION = 20000
+MAX_WAIT = 30
+REPORTABLE = (Reason.BUDGET_EXHAUSTED, Reason.PROVIDER_UNAVAILABLE, Reason.MODEL_REFUSED, Reason.CRASHED)
+
+
+class Correctable(Exception):
+    """模型改一改就能过的提交错误。"""
+
+
+def _ended() -> web.Response:
+    return error(409, "run_ended", "Run 已结束")
+
+
+def run_only(handler: Callable[[web.Request, Dispatcher, Live], Awaitable[web.Response]]):
+    """核对 Run 凭证，由它决定是哪个 Run。"""
+    async def wrapped(request: web.Request) -> web.StreamResponse:
+        dispatcher = request.app[DISPATCHER]
+        run_id = dispatcher.tokens.get(hashlib.sha256(bearer(request)).digest())
+        if run_id is None:
+            return unauthorized()
+        if dispatcher.kernel.run(run_id)["ended_at"]:
+            return _ended()
+        live = dispatcher.lives.get(run_id)
+        if live is None or live.submitting:
+            return error(409, "conflict", "正在提交，暂不接受其他请求")
+        try:
+            return await handler(request, dispatcher, live)
+        except ResourceExceeded as e:
+            return error(413, "resource_exceeded", str(e))
+        except NotFound as e:
+            return error(404, "not_found", str(e))
+        except (Conflict, IllegalTransition) as e:
+            if dispatcher.kernel.run(run_id)["ended_at"]:
+                return _ended()
+            return error(409, "conflict", str(e))
+        except (ValueError, TypeError, OverflowError) as e:
+            return error(400, "bad_request", str(e))
+    return wrapped
+
+
+routes = web.RouteTableDef()
+
+
+def _texts(value: Any, name: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{name} 必须是字符串列表")
+    for v in value:
+        v.encode()
+    return value
+
+
+@routes.post(PREFIX + "ask")
+@run_only
+async def ask(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    question = (await json_body(request, {"question"}))["question"]
+    if not isinstance(question, str) or len(question) > MAX_QUESTION:
+        raise ValueError(f"question 须为不超过 {MAX_QUESTION} 字符的文字")
+    question.encode()
+    if live.submitting:  # 读请求体期间可能已经开始提交
+        raise Conflict("正在提交")
+    question_id = dispatcher.kernel.ask(live.run_id, live.scrub(question))
+    dispatcher.wake.set()
+    return web.json_response({"question_id": question_id})
+
+
+@routes.get(PREFIX + "answer")
+@run_only
+async def answer(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    question_id = int(request.query.get("question_id", ""))
+    wait = float(request.query.get("wait", "0"))
+    if not 0 <= wait <= MAX_WAIT:
+        raise ValueError(f"wait 须在 0 到 {MAX_WAIT} 之间")
+    deadline = asyncio.get_running_loop().time() + wait
+    while True:
+        run = dispatcher.kernel.run(live.run_id)
+        if run["ended_at"]:
+            return _ended()
+        questions = dispatcher.kernel.task(live.task_id)["questions"]
+        found = [q for q in questions if q["id"] == question_id and q["run_id"] == live.run_id]
+        if not found:
+            raise NotFound("没有这个问题")
+        # 调度器恢复执行之后才给答复，保证答复后的工作计入执行时长
+        if found[0]["answer"] is not None and run["task_state"] == State.RUNNING:
+            return web.json_response({"answer": found[0]["answer"]})
+        if asyncio.get_running_loop().time() >= deadline or dispatcher.stopping.is_set():
+            return web.json_response({"answer": None})
+        await asyncio.sleep(0.1)
+
+
+@routes.post(PREFIX + "fail")
+@run_only
+async def fail(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    body = await json_body(request, {"reason", "detail"})
+    reason, detail = body["reason"], body["detail"]
+    if reason not in REPORTABLE:
+        raise ValueError(f"reason 只能是 {'、'.join(REPORTABLE)}")
+    if not isinstance(detail, str):
+        raise ValueError("detail 必须是文字")
+    detail = live.scrub(detail.encode("utf-8", "replace").decode())[:DETAIL_LIMIT]
+    if live.submitting:
+        raise Conflict("正在提交")
+    if dispatcher.kernel.run(live.run_id)["task_state"] == State.RUNNING:
+        dispatcher.kernel.fail_run(live.run_id, Reason(reason), detail)
+    else:
+        dispatcher.kernel.release(live.run_id, f"{reason}：{detail}")
+    dispatcher.wake.set()
+    return web.json_response({})
+
+
+# ---- 提交 ----
+
+
+@routes.post(PREFIX + "submit")
+@run_only
+async def submit(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    body = await json_body(request, {"summary", "artifacts", "known_issues"})
+    summary = body["summary"]
+    if not isinstance(summary, str):
+        raise ValueError("summary 必须是文字")
+    summary.encode()
+    known = _texts(body["known_issues"], "known_issues")
+    paths = _texts(body["artifacts"], "artifacts")
+    if not 0 < len(paths) <= MAX_ARTIFACTS:
+        raise ValueError(f"artifacts 须有 1 到 {MAX_ARTIFACTS} 个路径")
+    paths = list(dict.fromkeys(map(workspace_path, paths)))
+    # 从这里到 submitting = True 之间不能有 await
+    if live.submitting:
+        raise Conflict("正在提交")
+    run = dispatcher.kernel.run(live.run_id)
+    if run["ended_at"] or run["task_state"] != State.RUNNING:
+        raise Conflict("任务不在执行中")
+    live.submitting = True
+    root = dispatcher.config.home / "artifacts"
+    tmp = root / f".tmp-run-{live.run_id}-{secrets.token_hex(4)}"
+    try:
+        tmp.mkdir(parents=True, mode=0o700)
+        manifest = await _collect(dispatcher, live, paths, tmp)
+        delivery = {"summary": live.scrub(summary), "known_issues": [live.scrub(k) for k in known],
+                    "artifacts": manifest}
+        (tmp / "manifest.json").write_text(json.dumps(delivery, ensure_ascii=False, indent=2))
+        _publish(dispatcher, live, tmp, root / f"run-{live.run_id}", delivery)
+    except Correctable as e:
+        try:
+            await _regrant(dispatcher, live, live.sandbox_token)  # 把原凭证登记回去
+        except ServiceError as failure:
+            return _crash(dispatcher, live, f"提交时{failure}")
+        if dispatcher.kernel.run(live.run_id)["ended_at"]:
+            return _ended()
+        return error(400, "bad_request", str(e))
+    except (Conflict, IllegalTransition):
+        raise
+    except Exception as e:
+        why = str(e) if isinstance(e, ServiceError) else type(e).__name__
+        return _crash(dispatcher, live, f"提交失败：{why}")
+    finally:
+        live.submitting = False
+        shutil.rmtree(tmp, ignore_errors=True)
+        dispatcher.wake.set()
+    return web.json_response({})
+
+
+def _crash(dispatcher: Dispatcher, live: Live, detail: str) -> web.Response:
+    """沙箱或平台故障。Run 可能已经因为别的原因结束了。"""
+    log.warning("Run %s %s", live.run_id, detail)
+    if not dispatcher.kernel.run(live.run_id)["ended_at"]:
+        dispatcher.kernel.fail_run(live.run_id, Reason.CRASHED, detail)
+    return _ended()
+
+
+def _publish(dispatcher: Dispatcher, live: Live, tmp: Path, final: Path, delivery: dict) -> None:
+    """改名并记录交付，中间没有 await，取消和超时插不进来。"""
+    if dispatcher.kernel.run(live.run_id)["ended_at"]:
+        raise Conflict("Run 已结束")
+    if final.exists():  # 换过内核库、编号重复时留下的旧产物
+        final.rename(final.with_name(f"{final.name}.old-{secrets.token_hex(4)}"))
+    tmp.rename(final)
+    try:
+        dispatcher.kernel.submit(live.run_id, delivery)
+    except BaseException:
+        shutil.rmtree(final, ignore_errors=True)
+        raise
+
+
+async def _regrant(dispatcher: Dispatcher, live: Live, token: str) -> None:
+    if not dispatcher.kernel.run(live.run_id)["ended_at"]:
+        await dispatcher.put_grant(f"/v1/sandboxes/{live.sandbox_id}/grant", "sandbox",
+                                   token, live.expires_at)
+
+
+async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directory: Path) -> list[dict]:
+    """换上内核自己的凭证（harness 从此改不了文件），逐个取出，返回清单。"""
+    token = secrets.token_urlsafe(32)
+    await dispatcher.put_grant(f"/v1/sandboxes/{live.sandbox_id}/grant", "sandbox", token, live.expires_at)
+    url = f"{dispatcher.config.sandbox_url.rstrip('/')}/v1/sandboxes/{live.sandbox_id}/files"
+    manifest: list[dict] = []
+    total = 0
+    for number, path in enumerate(paths, 1):
+        name = f"{number:03}.tar"
+        digest, size = hashlib.sha256(), 0
+        try:
+            async with dispatcher.session.get(
+                    url, params={"path": path}, headers={"Authorization": f"Bearer {token}"},
+                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=180)) as r:
+                if r.status != 200:
+                    body = {}
+                    with contextlib.suppress(ValueError):
+                        body = json.loads(await r.read())
+                    kind = body.get("kind") if isinstance(body, dict) else None
+                    if r.status in (400, 413) or (r.status == 409 and kind == "sandbox_error"):
+                        raise Correctable(f"取不出 {path}：{body.get('error', r.status)}")
+                    raise ServiceError(f"取文件时沙箱服务返回 {r.status}")
+                skipped = _skipped(r.headers.get("X-Skipped", ""))
+                with open(directory / name, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 20):
+                        size += len(chunk)
+                        if total + size > MAX_TOTAL:
+                            raise Correctable("产物总大小超过 1 GiB")
+                        digest.update(chunk)
+                        await asyncio.to_thread(f.write, chunk)
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise ServiceError(f"取文件时连接中断（{type(e).__name__}）") from None
+        total += size
+        await asyncio.to_thread(_check_tar, directory / name)
+        manifest.append({"path": path, "file": name, "size": size, "sha256": digest.hexdigest(),
+                         "skipped": skipped})
+    return manifest
+
+
+def _check_tar(path: Path) -> None:
+    """确认拿到的是完整的归档。只读目录，不解包。"""
+    with tarfile.open(path, "r:") as tar:
+        for _ in tar:
+            pass
+
+
+def _skipped(header: str) -> dict:
+    if not header:
+        return {"names": [], "total": 0, "truncated": False}
+    return json.loads(base64.b64decode(header))

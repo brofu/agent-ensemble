@@ -47,6 +47,7 @@ def _tier(profile: Profile, name: str, value: Any) -> str:
 class Kernel:
     def __init__(self, path: Path | str):
         self.store = Store(path)
+        self.instance: str = self.store.db.execute("SELECT id FROM instance").fetchone()[0]
 
     # ---- 人的操作 ----
 
@@ -110,8 +111,8 @@ class Kernel:
         with self.store.write() as db:
             task = self._task(db, task_id)
             self._move(db, task, State.READY, Actor.HUMAN, {"answer": text},
-                       require=State.WAITING, run_id=self._open_run(db, task_id)["id"]
-                       if task["state"] == State.WAITING else None)
+                       require=State.WAITING, run_id=run["id"]
+                       if (run := self._open_run(db, task_id)) else None)
             db.execute(
                 "UPDATE questions SET answer = ? WHERE task_id = ? AND answer IS NULL",
                 (text, task_id),
@@ -162,7 +163,10 @@ class Kernel:
     # ---- 调度器 ----
 
     def start_run(self, task_id: int) -> int:
-        """开始执行，返回 Run 编号。答复提问后沿用原来的 Run，其余情况新开。"""
+        """开始执行，返回 Run 编号。答复提问后沿用原来的 Run，其余情况新开。
+
+        上一个 Run 是被释放的（等得太久或内核重启），新开的这个不多占尝试次数。
+        """
         with self.store.write() as db:
             task = self._task(db, task_id)
             run = self._open_run(db, task_id) if task["state"] == State.READY else None
@@ -175,7 +179,12 @@ class Kernel:
                 " VALUES (?, ?, ?, ?)",
                 (task_id, TIERS[task["lead_tier"]], TIERS[task["worker_tier"]], _now()),
             ).lastrowid
-            db.execute("UPDATE tasks SET attempts_used = attempts_used + 1 WHERE id = ?", (task_id,))
+            previous = db.execute(
+                "SELECT outcome FROM runs WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                (task_id, run_id)).fetchone()
+            if previous is None or previous["outcome"] != "released":
+                db.execute("UPDATE tasks SET attempts_used = attempts_used + 1 WHERE id = ?",
+                           (task_id,))
             self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run_id)
             return run_id
 
@@ -185,6 +194,15 @@ class Kernel:
             task, _ = self._active(db, run_id)
             self._end_run(db, run_id, "failed", reason)
             return self._retry_or_fail(db, task, reason, Actor.SCHEDULER, run_id, {"detail": detail})
+
+    def release(self, run_id: int, detail: str = "") -> None:
+        """结束 Run 但不改任务状态（任务在等答复或等恢复），之后新开 Run 继续。"""
+        with self.store.write() as db:
+            task, _ = self._active(db, run_id)
+            if task["state"] == State.RUNNING:
+                raise Conflict("执行中的 Run 不能释放")
+            self._end_run(db, run_id, "released")
+            self._event(db, task["id"], Actor.SCHEDULER, "released", {"detail": detail}, run_id)
 
     # ---- 执行者的请求 ----
 
@@ -197,16 +215,17 @@ class Kernel:
             self._move(db, task, State.ACCEPTING, Actor.RUN, run_id=run_id)
             self._end_run(db, run_id, "submitted", delivery=delivery)
 
-    def ask(self, run_id: int, question: str) -> None:
+    def ask(self, run_id: int, question: str) -> int:
         """提问并等待。Run 保持未结束。"""
         _nonempty("问题", question)
         with self.store.write() as db:
             task, _ = self._active(db, run_id)
-            db.execute(
+            question_id = db.execute(
                 "INSERT INTO questions(task_id, run_id, question) VALUES (?, ?, ?)",
                 (task["id"], run_id, question),
-            )
+            ).lastrowid
             self._move(db, task, State.WAITING, Actor.RUN, {"question": question}, run_id=run_id)
+            return question_id
 
     # ---- 验收程序 ----
 
@@ -249,6 +268,19 @@ class Kernel:
         for run in view["runs"]:
             run["delivery"] = json.loads(run["delivery"]) if run["delivery"] else None
         return view
+
+    def run(self, run_id: int) -> dict[str, Any]:
+        """一个 Run，附带任务当前的状态。"""
+        row = self.store.db.execute(
+            "SELECT r.*, t.state AS task_state FROM runs r JOIN tasks t ON t.id = r.task_id"
+            " WHERE r.id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"没有 Run {run_id}")
+        return dict(row)
+
+    def open_runs(self) -> list[dict[str, Any]]:
+        rows = self.store.db.execute("SELECT id FROM runs WHERE ended_at IS NULL ORDER BY id")
+        return [self.run(r["id"]) for r in rows.fetchall()]
 
     # ---- 内部 ----
 

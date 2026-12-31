@@ -20,11 +20,11 @@
 - [x] 2. 沙箱服务：统一接口、Docker 实现、出口代理
 - [x] 3a. 记忆服务：保存会话
 - [x] 3b. Harness 程序：接上 Claude Agent SDK、沙箱工具和任务工具
-- [ ] 3c. 内核调度：发放和回收凭证，在容器里启动 harness
+- [x] 3c. 内核调度：发放和回收凭证，在容器里启动 harness
 - [ ] 4. 预算和验收
 - [ ] 5. 全程联调
 
-目前任务批准后会停在“就绪”，因为负责执行的部分还没写。
+目前任务能执行到“待验收”，验收还没写。三个服务的地址要手工配置，见 `tests/test_e2e.py`；第 5 步会用 Docker Compose 配好。
 
 ## 试用
 
@@ -36,8 +36,8 @@ uv run ens contract T1 > contract.json        # 补上 acceptance 后：
 uv run ens contract T1 --set contract.json
 uv run ens approve T1
 uv run ens status T1
-uv run python -m agent_ensemble.sandbox       # 沙箱服务，目前还没有和内核连起来
-uv run python -m agent_ensemble.memory        # 记忆服务，同样还没有连起来
+uv run python -m agent_ensemble.sandbox       # 沙箱服务
+uv run python -m agent_ensemble.memory        # 记忆服务
 uv run pytest                                 # 运行测试，沙箱部分需要 Docker 和 python:3.13-slim 镜像
 uv run pytest -m 'not docker'                 # 只跑不需要 Docker 的测试
 ```

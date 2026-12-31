@@ -17,8 +17,10 @@ def main() -> None:
     home = Path(os.environ.get("ENS_HOME", Path.home() / ".agent-ensemble"))
     port = int(os.environ.get("ENS_MEMORY_PORT", PORT))
     token = load_or_create(home / "memory-admin-token")
+    hosts = [h.strip() for h in os.environ.get("ENS_LISTEN", HOST).split(",") if h.strip()] or [HOST]
     app = make_app(token, home / "memory.db")
-    web.run_app(app, host=HOST, port=port, print=lambda _: print(f"记忆服务已启动：http://{HOST}:{port}", flush=True))
+    web.run_app(app, host=hosts, port=port,
+                print=lambda _: print(f"记忆服务已启动：{'、'.join(hosts)} 端口 {port}", flush=True))
 
 
 if __name__ == "__main__":

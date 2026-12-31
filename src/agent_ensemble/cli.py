@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import os
 import sys
 import urllib.error
@@ -16,12 +17,17 @@ STATE_NAMES = {
     "proposed": "提议", "ready": "就绪", "running": "执行中", "accepting": "待验收",
     "waiting": "等待决定", "done": "完成", "failed": "失败", "cancelled": "已取消",
 }
-OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败", "cancelled": "已取消"}
+OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败", "cancelled": "已取消",
+                 "released": "已释放"}
 HOST, PORT = "127.0.0.1", 8700
 
 
 def home() -> Path:
     return Path(os.environ.get("ENS_HOME", Path.home() / ".agent-ensemble"))
+
+
+def port() -> int:
+    return int(os.environ.get("ENS_KERNEL_PORT", PORT))
 
 
 def dollars(text: str) -> int:
@@ -46,7 +52,7 @@ def call(method: str, path: str, body: Any = None) -> Any:
         token = (home() / "token").read_text().strip()
     except FileNotFoundError:
         sys.exit("还没有启动过内核。请先运行：ens serve")
-    url = os.environ.get("ENS_URL", f"http://{HOST}:{PORT}")
+    url = os.environ.get("ENS_URL", f"http://{HOST}:{port()}")
     request = urllib.request.Request(
         url + path, method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
@@ -76,6 +82,20 @@ def line(t: dict[str, Any]) -> str:
             f"  尝试 {t['attempts_used']}/{t['max_attempts']}  {goal}")
 
 
+def size(n: int) -> str:
+    return f"{n} B" if n < 1024 else f"{n / 1024:.1f} KiB" if n < 1 << 20 else f"{n / (1 << 20):.1f} MiB"
+
+
+def show_delivery(run_id: int, delivery: dict[str, Any]) -> None:
+    print(f"    自述：{delivery.get('summary', '')}")
+    for issue in delivery.get("known_issues", []):
+        print(f"    遗留问题：{issue}")
+    for a in delivery.get("artifacts", []):
+        skipped = a["skipped"]["total"]
+        print(f"    产物 {a['path']} -> {home() / 'artifacts' / f'run-{run_id}' / a['file']}"
+              f"（{size(a['size'])}，sha256 {a['sha256'][:12]}" + (f"，跳过 {skipped} 项" if skipped else "") + "）")
+
+
 def show_contract(t: dict[str, Any]) -> None:
     c = t["contract"]
     print(f"契约第 {t['contract_version']} 版\n  目标：{c['goal']}")
@@ -91,6 +111,8 @@ def show_contract(t: dict[str, Any]) -> None:
 
 def show(t: dict[str, Any]) -> None:
     print(line(t))
+    if t.get("waiting_for"):
+        print(f"  正在等：{t['waiting_for']}")
     print(f"  档位：主模型 {t['lead_tier']}，干活模型 {t['worker_tier']}")
     show_contract(t)
     for q in t["questions"]:
@@ -99,14 +121,20 @@ def show(t: dict[str, Any]) -> None:
         reason = f"（{r['reason']}）" if r["reason"] else ""
         print(f"  Run {r['id']}：主模型 {r['lead_model']}，干活模型 {r['worker_model']}，"
               f"结果 {OUTCOME_NAMES[r['outcome']]}{reason}")
+        if r["delivery"]:
+            show_delivery(r["id"], r["delivery"])
     print("历史")
     for e in t["events"]:
         if e["kind"] == "contract":
             what = f"契约改为第 {e['data']['version']} 版"
+        elif e["kind"] == "released":
+            what = f"释放 Run {e['run_id']}：{e['data']['detail'][:200]}"
         else:
             old = f"{STATE_NAMES[e['from_state']]} -> " if e["from_state"] else ""
             why = f"（{e['data']['reason']}）" if e["data"].get("reason") else ""
             what = f"{old}{STATE_NAMES[e['to_state']]}{why}"
+            if detail := e["data"].get("detail"):
+                what += f"：{detail[:200]}"
         print(f"  {e['at'][:19].replace('T', ' ')} UTC  {e['actor']:<9} {what}")
 
 
@@ -120,6 +148,7 @@ def read_contract(path: str) -> Any:
 def serve(_: argparse.Namespace) -> None:
     from aiohttp import web
 
+    from .kernel.dispatcher import Config, Dispatcher
     from .kernel.kernel import Kernel
     from .kernel.server import make_app
     from .kernel.store import SchemaMismatch
@@ -130,8 +159,12 @@ def serve(_: argparse.Namespace) -> None:
         kernel = Kernel(home() / "kernel.db")
     except SchemaMismatch as e:
         sys.exit(f"启动失败：{e}。本版本不支持迁移，请把旧库移走，或用 ENS_HOME 指定新目录")
-    app = make_app(kernel, token)
-    web.run_app(app, host=HOST, port=PORT, print=lambda _: print(f"内核已启动：http://{HOST}:{PORT}"))
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
+    hosts = [h.strip() for h in os.environ.get("ENS_LISTEN", HOST).split(",") if h.strip()] or [HOST]
+    app = make_app(kernel, token, Dispatcher(kernel, Config.from_env(home())))
+    started = "、".join(f"http://{h}:{port()}" for h in hosts)
+    web.run_app(app, host=hosts, port=port(), shutdown_timeout=5,
+                print=lambda _: print(f"内核已启动：{started}", flush=True))
 
 
 def tiers(a: argparse.Namespace) -> dict[str, str]:
@@ -170,7 +203,10 @@ def status(a: argparse.Namespace) -> None:
     if a.id is not None:
         return show(call("GET", f"/v1/tasks/{a.id}"))
     tasks = call("GET", "/v1/tasks")
-    print("\n".join(map(line, tasks)) if tasks else "还没有任务。用 ens new 新建一个")
+    if not tasks:
+        return print("还没有任务。用 ens new 新建一个")
+    for t in tasks:
+        print(line(t) + (f"\n    正在等：{t['waiting_for']}" if t.get("waiting_for") else ""))
 
 
 def answer(a: argparse.Namespace) -> None:

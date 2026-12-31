@@ -5,9 +5,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 2  # 表结构版本，记在 PRAGMA user_version
+VERSION = 3  # 表结构版本，记在 PRAGMA user_version
 
 SCHEMA = """
+-- 本内核库的随机标识，区分不同库里重复的 Run 编号
+CREATE TABLE IF NOT EXISTS instance (id TEXT NOT NULL);
+INSERT INTO instance SELECT lower(hex(randomblob(6))) WHERE NOT EXISTS (SELECT 1 FROM instance);
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -33,7 +36,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL REFERENCES tasks(id),
-    outcome TEXT,          -- 空表示未结束；submitted / failed / cancelled
+    outcome TEXT,          -- 空表示未结束；submitted / failed / cancelled / released
     reason TEXT,
     delivery TEXT,
     started_at TEXT NOT NULL,

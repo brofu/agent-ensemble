@@ -18,6 +18,7 @@ from ..sandbox.provider import workspace_path
 from .services import End, Http, Kernel, Unknown, Unreachable, reply
 
 MAX_OUTPUT = 30000
+SUBMIT_TIMEOUT = 1800  # 内核要取完全部产物才回复
 # 解析链接后的路径、类型和权限。echo x 用来保住名字结尾的换行
 PROBE = r"""p=$(realpath -m -- "$1" && echo x) || exit 1
 p=${p%??}
@@ -210,9 +211,9 @@ def build(run, sandbox: Sandbox, kernel: Kernel) -> dict:
         await sandbox.write(real, text.replace(old, new), mode)
         return f"已替换 {count} 处"
 
-    async def post(path: str, body: dict) -> dict:
+    async def post(path: str, body: dict, timeout: float = 30) -> dict:
         try:
-            status, data = await kernel.call("POST", path, json=body)
+            status, data = await kernel.call("POST", path, json=body, timeout=timeout)
         except Unreachable:
             raise End("fail", "crashed", "连不上内核") from None
         except Unknown as e:
@@ -227,7 +228,8 @@ def build(run, sandbox: Sandbox, kernel: Kernel) -> dict:
         await post("/v1/run/submit", {
             "summary": _check(args["summary"], str, "summary"),
             "artifacts": [_path(p) for p in _strings(args["artifacts"], "artifacts")],
-            "known_issues": _strings(args.get("known_issues", []), "known_issues")})
+            "known_issues": _strings(args.get("known_issues", []), "known_issues")},
+            timeout=SUBMIT_TIMEOUT)
         run.turn = "submit"
         return "已提交"
 

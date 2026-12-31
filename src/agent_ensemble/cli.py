@@ -28,6 +28,7 @@ HOST, PORT = "127.0.0.1", 8700
 PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
 DRAFT_WAIT = 700  # 起草最多调两次模型，每次 300 秒
 OUTPUT_LINES = 10
+MOCK_NOTE = "mock：模型是假的，花费是模拟的"
 
 
 def home() -> Path:
@@ -36,6 +37,18 @@ def home() -> Path:
 
 def port() -> int:
     return int(os.environ.get("ENS_KERNEL_PORT", PORT))
+
+
+def is_mock() -> bool:
+    try:
+        return (home() / "mode").read_text().strip() == "mock"
+    except FileNotFoundError:
+        return False
+
+
+def note_mock() -> None:
+    if is_mock():
+        print(MOCK_NOTE, flush=True)
 
 
 def dollars(text: str) -> int:
@@ -258,7 +271,7 @@ def serve(_: argparse.Namespace) -> None:
 def up(a: argparse.Namespace) -> None:
     from . import deploy
 
-    deploy.up(a.key)
+    deploy.up(a.key, a.mock)
 
 
 def down(_: argparse.Namespace) -> None:
@@ -273,6 +286,7 @@ def tiers(a: argparse.Namespace) -> dict[str, str]:
 
 
 def new(a: argparse.Namespace) -> None:
+    note_mock()
     t = call("POST", "/v1/tasks", {
         "goal": a.goal, "budget_micros": a.budget, "profile": a.profile,
         "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)})
@@ -281,6 +295,7 @@ def new(a: argparse.Namespace) -> None:
 
 
 def draft(a: argparse.Namespace) -> None:
+    note_mock()
     old = call("GET", f"/v1/tasks/{a.id}")
     print(f"正在请 {TIERS[old['lead_tier']]} 起草（可能要几分钟）……", flush=True)
     body = {"version": old["contract_version"], "feedback": a.feedback}
@@ -332,6 +347,7 @@ def approve(a: argparse.Namespace) -> None:
 
 
 def status(a: argparse.Namespace) -> None:
+    note_mock()
     if a.id is not None:
         return show(call("GET", f"/v1/tasks/{a.id}"))
     tasks = call("GET", "/v1/tasks")
@@ -462,6 +478,7 @@ def parser() -> argparse.ArgumentParser:
 
     s = add("up", up, "用 Docker Compose 启动全部服务", needs_id=False)
     s.add_argument("--key", action="store_true", help="更换 Anthropic API key")
+    s.add_argument("--mock", action="store_true", help="用假模型按剧本走示例任务，不需要 API key，用来检查安装")
     add("down", down, "停止全部服务，保留数据", needs_id=False)
     add("serve", serve, "只启动内核（开发用）", needs_id=False)
     s = add("new", new, "新建任务", needs_id=False)

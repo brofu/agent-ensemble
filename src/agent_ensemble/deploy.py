@@ -1,21 +1,27 @@
-"""ens up / ens down：用 Docker Compose 启停全部服务（deploy/compose.yaml）。"""
+"""ens up / ens down：用 Docker Compose 启停全部服务（deploy/compose.yaml）。
+
+--mock 时叠加 deploy/compose.mock.yaml，模型换成本地的假服务（mock.py），不读取也不保存真实的 key。
+一个 ENS_HOME 首次 up 时定下模式，之后不能换，免得两种数据混在一起。
+"""
 
 import contextlib
 import getpass
 import hashlib
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
-from .cli import home, port
+from .cli import MOCK_NOTE, home, is_mock, port
 from .sandbox.harness import NETWORK
 from .tokens import load_or_create
 
 PROJECT = "agent-ensemble"
 SOCKET = "/var/run/docker.sock"
+MIN_ENGINE = 28  # 更早的引擎不支持沙箱网络的 isolated 网关：27 报错，26 及以前悄悄忽略
 IMAGES = ("harness", "coding", "services")
 
 
@@ -38,9 +44,14 @@ def run(*args: str, check: bool = True, capture: bool = True) -> subprocess.Comp
     return done
 
 
+def compose_files() -> list[str]:
+    names = ["compose.yaml", "compose.mock.yaml"] if is_mock() else ["compose.yaml"]
+    return [a for name in names for a in ("-f", str(repository() / "deploy" / name))]
+
+
 def compose(*args: str, **kw) -> subprocess.CompletedProcess:
     return run("docker", "compose", "--env-file", str(home().resolve() / "compose.env"),
-               "-f", str(repository() / "deploy" / "compose.yaml"), *args, **kw)
+               *compose_files(), *args, **kw)
 
 
 def check_docker() -> None:
@@ -48,6 +59,18 @@ def check_docker() -> None:
         sys.exit("连不上 Docker。请确认已安装并启动，且当前用户能运行 docker version")
     if run("docker", "compose", "version", check=False).returncode:
         sys.exit("缺少 Docker Compose，请安装 docker compose 插件")
+
+
+def check_engine(mock: bool) -> None:
+    """隔离做不到就不启动。mock 只跑固定剧本，隔离弱一些也可以，但要说清楚。"""
+    version = run("docker", "version", "--format", "{{.Server.Version}}").stdout.strip()
+    major = int(re.match(r"\d*", version)[0] or 0)
+    if major >= MIN_ENGINE:
+        return
+    problem = f"Docker 引擎 {version} 太旧，沙箱可能连得到宿主机（Docker Desktop 上是它的虚拟机）"
+    if not mock or major == 27:
+        sys.exit(f"{problem}。请升级到 {MIN_ENGINE} 或更新的版本")
+    print(f"警告：{problem}。mock 可以继续；用真实模型之前请升级到 {MIN_ENGINE} 以上", flush=True)
 
 
 def write_private(path: Path, text: str) -> None:
@@ -72,15 +95,32 @@ def api_key(path: Path, replace: bool) -> str:
     return key
 
 
-def prepare(replace_key: bool) -> None:
+def check_mode(mock: bool) -> None:
+    root = home()
+    if (root / "mode").is_file():
+        used = (root / "mode").read_text().strip()
+    elif any((root / name).exists() for name in ("secrets", "kernel", "token", "compose.env")):
+        used = "real"  # 有记录之前就用过的目录
+    else:
+        return
+    if used != ("mock" if mock else "real"):
+        was = "mock" if used == "mock" else "真实"
+        flag = "uv run ens up --mock" if used == "mock" else "uv run ens up"
+        sys.exit(f"{root} 是{was}模式的数据目录，不能换模式。继续用它请运行 {flag}；"
+                 "要换模式请设环境变量 ENS_HOME 指向另一个目录")
+
+
+def prepare(replace_key: bool, mock: bool = False) -> None:
     """建目录，生成缺少的凭证，写给 compose 的环境文件。"""
     root = home().resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.chmod(0o700)
+    write_private(root / "mode", "mock" if mock else "real")
     private = root / "secrets"
     for path in (private, root / "kernel", root / "artifacts", root / "sandbox", root / "memory"):
         path.mkdir(exist_ok=True, mode=0o700)
-    key = api_key(private / "anthropic-api-key", replace_key)
+    # mock 模式只给占位值，不碰真实的 key
+    key = "mock-not-a-key" if mock else api_key(private / "anthropic-api-key", replace_key)
     load_or_create(root / "token")
     load_or_create(private / "sandbox-admin-token")
     load_or_create(private / "memory-admin-token")
@@ -92,7 +132,7 @@ def prepare(replace_key: bool) -> None:
     write_private(private / "postgres.env", f"POSTGRES_PASSWORD='{password}'\n")
     env = {"ANTHROPIC_API_KEY": key, "LITELLM_MASTER_KEY": admin_key,
            "DATABASE_URL": f"postgresql://postgres:{password}@postgres:5432/litellm"}
-    if base := os.environ.get("ANTHROPIC_API_BASE"):  # 不设则用官方地址
+    if base := "http://mock:8703" if mock else os.environ.get("ANTHROPIC_API_BASE"):  # 不设则用官方地址
         env["ANTHROPIC_API_BASE"] = base
     write_private(private / "litellm.env", "".join(f"{k}='{v}'\n" for k, v in env.items()))
     # 单个文件挂进目录挂载里时要有落脚点，先建好免得由 Docker 建成 root 的
@@ -118,6 +158,8 @@ def source_hash(name: str) -> str:
 def build_images() -> None:
     args = []
     if proxy := os.environ.get("HTTPS_PROXY"):
+        if sys.platform == "darwin":  # 构建在 Docker Desktop 的虚拟机里，本机代理要换个名字才连得到
+            proxy = re.sub(r"(//(?:[^/@]*@)?)(127\.0\.0\.1|localhost)(?=[:/]|$)", r"\1host.docker.internal", proxy)
         args += ["--proxy", proxy]
     if ca := os.environ.get("SSL_CERT_FILE"):
         args += ["--ca", ca]
@@ -132,11 +174,12 @@ def build_images() -> None:
 
 
 def settings() -> dict[str, str]:
+    suffix = "-mock" if is_mock() else ""  # 两种模式默认不共用容器、网络和数据卷
     return {"ENS_HOME": str(home().resolve()), "ENS_UID": str(os.getuid()), "ENS_GID": str(os.getgid()),
             "ENS_KERNEL_PORT": str(port()),
-            "ENS_HARNESS_NETWORK": os.environ.get("ENS_HARNESS_NETWORK", NETWORK),
-            "ENS_HARNESS_SCOPE": os.environ.get("ENS_HARNESS_SCOPE", "1"),
-            "ENS_COMPOSE_PROJECT": os.environ.get("ENS_COMPOSE_PROJECT", PROJECT)}
+            "ENS_HARNESS_NETWORK": os.environ.get("ENS_HARNESS_NETWORK", NETWORK + suffix),
+            "ENS_HARNESS_SCOPE": os.environ.get("ENS_HARNESS_SCOPE", "1" + suffix),
+            "ENS_COMPOSE_PROJECT": os.environ.get("ENS_COMPOSE_PROJECT", PROJECT + suffix)}
 
 
 def docker_gid() -> str:
@@ -153,10 +196,16 @@ def remove_stray_network(name: str) -> None:
         run("docker", "network", "rm", name)
 
 
-def up(replace_key: bool = False) -> None:
+def up(replace_key: bool = False, mock: bool = False) -> None:
     repository()
+    if mock and replace_key:
+        sys.exit("--mock 不使用 API key，不能和 --key 一起用")
+    check_mode(mock)
     check_docker()
-    prepare(replace_key)
+    check_engine(mock)
+    prepare(replace_key, mock)
+    if mock:
+        print(MOCK_NOTE, flush=True)
     build_images()
     env = {**settings(), "ENS_DOCKER_GID": docker_gid()}
     if any("'" in v for v in env.values()):
@@ -167,7 +216,7 @@ def up(replace_key: bool = False) -> None:
     if compose("up", "-d", "--wait", "--wait-timeout", "600", "--remove-orphans",
                check=False, capture=False).returncode:
         sys.exit(f"启动失败。查看日志：docker compose --env-file {home() / 'compose.env'} "
-                 f"-f {repository() / 'deploy' / 'compose.yaml'} logs")
+                 f"{' '.join(compose_files())} logs")
     print('已启动。新建任务：uv run ens new "目标" --budget 5（停止：uv run ens down）')
 
 

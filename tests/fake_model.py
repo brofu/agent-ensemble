@@ -12,6 +12,8 @@ from collections import namedtuple
 
 from aiohttp import web
 
+from agent_ensemble.mock import message, respond
+
 Fail = namedtuple("Fail", "status body")
 Wait = namedtuple("Wait", "seconds step")
 REFUSE = object()
@@ -86,33 +88,7 @@ class Model:
                 self.count += 1
                 content.append({"type": "tool_use", "id": f"toolu_{self.count:04d}",
                                 "name": SHORT.get(name, name), "input": args})
-        if not body.get("stream"):  # 起草契约用的是非流式请求
-            return web.json_response({
-                "id": f"msg_{self.count}", "type": "message", "role": "assistant", "model": body["model"],
-                "content": content, "stop_reason": stop, "stop_sequence": None, "usage": dict(self.usage)})
-        return await self.stream(request, body["model"], content, stop)
-
-    async def stream(self, request, model, content, stop):
-        self.count += 1
-        usage = dict(self.usage)
-        message = {"id": f"msg_{self.count}", "type": "message", "role": "assistant", "model": model,
-                   "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
-        response = web.StreamResponse(headers={"content-type": "text/event-stream"})
-        await response.prepare(request)
-
-        async def event(kind, **data):
-            await response.write(f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n".encode())
-
-        await event("message_start", message=message)
-        for index, block in enumerate(content):
-            if block["type"] == "text":
-                start, delta = {**block, "text": ""}, {"type": "text_delta", "text": block["text"]}
-            else:
-                start = {**block, "input": {}}
-                delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
-            await event("content_block_start", index=index, content_block=start)
-            await event("content_block_delta", index=index, delta=delta)
-            await event("content_block_stop", index=index)
-        await event("message_delta", delta={"stop_reason": stop, "stop_sequence": None}, usage=usage)
-        await event("message_stop")
-        return response
+        if body.get("stream"):  # 起草契约用的是非流式请求
+            self.count += 1
+        reply = message(f"msg_{self.count}", body["model"], content, stop, dict(self.usage))
+        return await respond(request, bool(body.get("stream")), reply)

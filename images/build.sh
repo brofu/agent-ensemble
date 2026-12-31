@@ -14,8 +14,10 @@ done
 cd "$(dirname "$0")/.."
 set --
 [ -z "$ca" ] || set -- "$@" --secret "id=ca,src=$ca"
-# 代理可能只监听本机，所以构建时用宿主机网络；代理变量是预定义构建参数，不会留在镜像里
-[ -z "$proxy" ] || set -- "$@" --network host --build-arg "HTTPS_PROXY=$proxy" --build-arg "HTTP_PROXY=$proxy"
+# 代理变量是预定义构建参数，不会留在镜像里
+[ -z "$proxy" ] || set -- "$@" --build-arg "HTTPS_PROXY=$proxy" --build-arg "HTTP_PROXY=$proxy"
+# 代理可能只监听本机，所以构建时用宿主机网络；Docker Desktop 上经 host.docker.internal 访问，用默认网络
+case "$proxy" in ""|*host.docker.internal*) ;; *) set -- "$@" --network host ;; esac
 [ -z "$label" ] || set -- "$@" --label "$label"
 for name in ${names:-harness coding services}; do
   DOCKER_BUILDKIT=1 docker build "$@" -f "images/$name/Dockerfile" -t "ens-$name:dev" .

@@ -1,0 +1,27 @@
+# ens up --mock 时叠加在 compose.yaml 上：多一个假模型服务，LiteLLM 的上游指向它
+services:
+  mock:
+    image: ens-services:dev
+    pull_policy: never
+    restart: unless-stopped
+    user: "${ENS_UID}:${ENS_GID}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "-m", "agent_ensemble.mock"]
+    networks: [mock]  # 只有 LiteLLM 连得到
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8703), 4)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  litellm:
+    environment: {NO_PROXY: mock}  # 免得被 Docker 注入的代理设置带走
+    networks: [mock]
+    depends_on: {mock: {condition: service_healthy}}
+
+networks:
+  mock:
+    internal: true

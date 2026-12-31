@@ -26,9 +26,27 @@
 
 目前任务能从提交走到验收通过，但只用假模型测过。全部服务用 Docker Compose 一条命令启动。
 
+## 先用假模型检查安装
+
+不需要 API key，不花钱：用真实的全套服务走一个示例任务，只有模型是按剧本演的（不管目标写什么，都是“写一个 add 函数”），输出里的花费是模拟的。需要下面“试用”里的 Docker 和 uv。
+
+```bash
+export ENS_HOME=~/.agent-ensemble-mock   # 模式定下后不能换，和真实数据分开
+uv run ens up --mock
+uv run ens new "写一个 add 函数" --budget 5
+uv run ens draft T1
+uv run ens approve T1
+uv run ens status T1                     # 多看几次，直到出现“待你判定”
+uv run ens accept T1
+uv run ens fetch T1 ./mock-out
+uv run ens down
+```
+
+`status` 里应能看到：Run 1 故意把加法写成减法，验收不通过；Run 2 改对后通过，等你判定。和真实部署共用本机 8700 端口，另一套在运行时先停掉，或用 `ENS_KERNEL_PORT` 换一个。试完回到真实模式前先 `unset ENS_HOME`。
+
 ## 试用
 
-需要一台装了 Docker（含 Compose）的 Linux 或 macOS（含 Apple 芯片）机器、[uv](https://docs.astral.sh/uv/) 和一个 Anthropic API key。Linux 上当前用户要能不加 `sudo` 运行 `docker`。
+需要一台装了 Docker（引擎 28 以上，含 Compose）的 Linux 或 macOS（含 Apple 芯片）机器、[uv](https://docs.astral.sh/uv/) 和一个 Anthropic API key。Linux 上当前用户要能不加 `sudo` 运行 `docker`。
 
 ```bash
 git clone <本仓库> agent-ensemble && cd agent-ensemble

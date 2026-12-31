@@ -1,6 +1,7 @@
 """ens up / ens down：真的用 Docker Compose 起全套服务，只有上游模型是假的。"""
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -73,7 +74,9 @@ class Upstream:
 
 
 class Deployment:
-    def __init__(self, home: Path, upstream: Upstream):
+    def __init__(self, home: Path, upstream: Upstream | None):
+        """upstream 为 None 时用于 mock 模式：环境里的 key 和上游地址都不该被用到。"""
+        self.upstream = upstream
         tag = secrets.token_hex(4)
         self.home, self.project, self.scope = home, f"ens-compose-test-{tag}", f"compose-{tag}"
         self.network, self.port = f"ens-control-compose-{tag}", free_port()
@@ -81,7 +84,7 @@ class Deployment:
         self.env = {**os.environ, "ENS_HOME": str(home), "ENS_COMPOSE_PROJECT": self.project,
                     "ENS_HARNESS_NETWORK": self.network, "ENS_HARNESS_SCOPE": self.scope,
                     "ENS_KERNEL_PORT": str(self.port), "ANTHROPIC_API_KEY": self.key,
-                    "ANTHROPIC_API_BASE": upstream.url}
+                    "ANTHROPIC_API_BASE": upstream.url if upstream else "http://unused.invalid"}
         self.env.pop("ENS_URL", None)
         self.printed = ""
 
@@ -93,8 +96,10 @@ class Deployment:
         return done.stdout
 
     def compose(self, *args) -> str:
+        files = ["compose.yaml"] if self.upstream else ["compose.yaml", "compose.mock.yaml"]
         done = subprocess.run(["docker", "compose", "--env-file", str(self.home / "compose.env"),
-                               "-f", str(ROOT / "deploy" / "compose.yaml"), *args], env=self.env, text=True,
+                               *[a for f in files for a in ("-f", str(ROOT / "deploy" / f))], *args],
+                              env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
         assert done.returncode == 0, done.stdout[-6000:]
         return done.stdout
@@ -137,23 +142,36 @@ class Deployment:
         docker("network", "rm", self.network, check=False)
 
 
-@pytest.fixture
-def deployment(tmp_path):
+@contextlib.contextmanager
+def deployed(home: Path, upstream: Upstream | None):
     try:
         docker("compose", "version")
     except (OSError, subprocess.SubprocessError):
         pytest.skip("没有 Docker 或 Docker Compose")
-    upstream = Upstream()
-    d = Deployment(tmp_path / "home", upstream)
-    d.upstream = upstream
+    d = Deployment(home, upstream)
     try:
         yield d
     finally:
         try:
             d.remove()
         finally:
-            upstream.close()
             shutil.rmtree(d.home, ignore_errors=True)
+
+
+@pytest.fixture
+def deployment(tmp_path):
+    upstream = Upstream()
+    try:
+        with deployed(tmp_path / "home", upstream) as d:
+            yield d
+    finally:
+        upstream.close()
+
+
+@pytest.fixture
+def mock_deployment(tmp_path):
+    with deployed(tmp_path / "home", None) as d:
+        yield d
 
 
 def check_isolation(d: Deployment, services: dict[str, dict]) -> None:
@@ -277,3 +295,45 @@ def test_compose(deployment):
     assert "内核没清理完" in d.ens("down")
     assert not d.containers() and not d.harnesses() and not d.sandboxes()
     assert not docker("network", "ls", "-q", "--filter", f"name={d.network}").strip()
+
+
+def test_mock(mock_deployment):
+    """README 里的示例：用真实的 ens up --mock 走完，第一次验收不通过，第二次通过。"""
+    d, note = mock_deployment, "mock：模型是假的，花费是模拟的"
+    assert note in d.ens("up", "--mock")
+    services = d.containers()
+    assert set(services) == {*PORTS, "mock"}
+    published = {n: c["HostConfig"]["PortBindings"] for n, c in services.items() if c["HostConfig"]["PortBindings"]}
+    assert published == {"kernel": {"8700/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(d.port)}]}}
+    networks = {n: set(c["NetworkSettings"]["Networks"]) for n, c in services.items()}
+    assert networks["mock"] == {f"{d.project}_mock"}
+    assert {n for n, nets in networks.items() if nets & networks["mock"]} == {"mock", "litellm"}
+
+    assert note in d.ens("new", "写一个 add 函数", "--budget", "5")
+    drafted = d.ens("draft", "T1")
+    assert note in drafted and "【mock 示例】" in drafted and "test_add.py" in drafted
+    d.ens("approve", "T1", "--yes")
+    d.until(lambda: "待你判定" in d.ens("status", "T1"), timeout=300)
+    status = d.ens("status", "T1")
+    first, second = status.split("  Run 1：")[1].split("  Run 2：")
+    assert status.startswith(note), status
+    assert "验收 [tests] 不通过" in first and "验收 [tests] 通过" in second.split("历史")[0], status
+    d.ens("accept", "T1", "--yes")
+    d.ens("fetch", "T1", str(d.home.parent / "got"))
+    assert "return a + b" in (d.home.parent / "got" / "add.py").read_text()
+    d.until(lambda: "花费 $0.0000 " not in d.ens("status", "T1"))  # 花费入账有延迟
+    assert "完成" in d.ens("status", "T1").splitlines()[1]
+
+    # 真实的 key 没有被读进任何地方；换模式启动被拒绝，什么也不变
+    assert not (d.home / "secrets" / "anthropic-api-key").exists()
+    assert not any(d.key.encode() in p.read_bytes() for p in d.home.rglob("*") if p.is_file())
+    assert not key_holders(d) and d.key not in d.printed + d.compose("logs")
+    refused = subprocess.run([sys.executable, "-m", "agent_ensemble.cli", "up"], env=d.env, text=True,
+                             capture_output=True, timeout=60)
+    assert refused.returncode and "ENS_HOME" in refused.stderr
+    assert {n: c["Id"] for n, c in d.containers().items()} == {n: c["Id"] for n, c in services.items()}
+
+    d.ens("down")
+    assert not d.containers() and not d.harnesses() and not d.sandboxes()
+    assert not docker("network", "ls", "-q", "--filter", f"name={d.network}").strip()
+    assert not docker("network", "ls", "-q", "--filter", f"name={d.project}_").strip()

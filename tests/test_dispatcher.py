@@ -158,7 +158,7 @@ class Sandbox(Service):
             await self.gate.wait()
         path = request.query["path"]
         if path == "/workspace":
-            return web.Response(body=make_workspace(self.files))
+            return web.Response(body=make_workspace(self.files), headers={"X-Dir": "1"})
         if path not in self.files:
             return web.json_response({"error": "路径不存在", "kind": "sandbox_error"}, status=409)
         header = {"names": self.skipped, "total": len(self.skipped), "truncated": False}

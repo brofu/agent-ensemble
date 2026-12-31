@@ -22,7 +22,7 @@ from typing import Any
 
 import aiohttp
 
-from .kernel import Kernel
+from .kernel import Conflict, Kernel
 from .profiles import PROFILES, TIERS
 from .proxy import Proxy, ServiceError
 from .states import Reason, State
@@ -155,7 +155,7 @@ class Dispatcher:
     async def start(self) -> None:
         self.session = self.proxy.session = aiohttp.ClientSession()
         self._find_stale()
-        for path in (self.config.home / "artifacts").glob(".tmp-*"):
+        for path in [*(self.config.home / "artifacts").glob(".tmp-*"), *self.kernel.inputs.glob(".tmp-*")]:
             shutil.rmtree(path, ignore_errors=True)
         # 上次没结束的 Run 一律结束。它们的沙箱、harness 和会话凭证随后照常清理
         for run in self.kernel.open_runs():
@@ -564,6 +564,11 @@ class Dispatcher:
                                  live.sandbox_token, live.expires_at)
             if not self._alive(live):
                 return
+            step = "放入项目"
+            if self.kernel.input(task["id"]):
+                await self._put_input(live, self.kernel.input_data(task["id"]))
+                if not self._alive(live):
+                    return
             step = "登记会话凭证"
             await self.put_grant(f"/v1/runs/{live.name}/grant", "memory",
                                  live.session_token, live.expires_at)
@@ -580,6 +585,7 @@ class Dispatcher:
                 "run_id": live.name, "contract": task["contract"], "profile": task["profile"],
                 "lead_model": run["lead_model"], "worker_model": run["worker_model"],
                 "max_output_tokens": profile.max_output_tokens, "history": history,
+                "input": self.kernel.input(task["id"]) is not None,
                 "model": {"url": config.harness_model_url, "key": live.model_key},
                 "kernel": {"url": config.harness_kernel_url, "token": live.kernel_token},
                 "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
@@ -591,11 +597,25 @@ class Dispatcher:
             live.harness_id = started["id"]
         except Exception as e:
             # 只记异常类型：别的异常文字可能带着请求内容
-            why = str(e) if isinstance(e, ServiceError) else type(e).__name__
+            why = str(e) if isinstance(e, (ServiceError, Conflict)) else type(e).__name__
             live.doomed = f"启动失败（{step}）：{why}"
             log.warning("Run %s %s", live.run_id, live.doomed)
         finally:
             self.wake.set()
+
+    async def _put_input(self, live: Live, data: bytes) -> None:
+        url = f"{self.config.sandbox_url.rstrip('/')}/v1/sandboxes/{live.sandbox_id}/files"
+        try:
+            async with self.session.put(
+                    url, params={"path": "/workspace"}, data=data, allow_redirects=False,
+                    headers={"Authorization": f"Bearer {live.sandbox_token}"},
+                    timeout=aiohttp.ClientTimeout(total=180)) as r:
+                if r.status != 200:
+                    raise ServiceError(f"沙箱服务返回 {r.status}")
+        except TimeoutError:
+            raise ServiceError("沙箱服务超时") from None
+        except aiohttp.ClientError as e:
+            raise ServiceError(f"连不上沙箱服务（{type(e).__name__}）") from None
 
     def _history(self, task: dict[str, Any]) -> list[str]:
         """以前的问答，加上最近一次失败的原因。"""

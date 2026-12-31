@@ -1,5 +1,6 @@
 """内核操作。每个公开方法是一次事务：检查前置条件、改变状态、记录事件。"""
 
+import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime
@@ -47,6 +48,7 @@ def _tier(profile: Profile, name: str, value: Any) -> str:
 class Kernel:
     def __init__(self, path: Path | str):
         self.store = Store(path)
+        self.inputs = Path(path).parent / "inputs"  # 带入项目的归档
         self.instance: str = self.store.db.execute("SELECT id FROM instance").fetchone()[0]
 
     # ---- 人的操作 ----
@@ -105,27 +107,59 @@ class Kernel:
                 return self._save_contract(db, task, contract)
             return self._save_contract(db, task, contract, Actor.MODEL, model=model)
 
+    def set_input(self, task_id: int, sha256: str, size: int, files: int, context: list[str]) -> None:
+        """记录带入的项目。批准前可以换，批准后冻结。归档要先放到 input_path。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if task["state"] != State.PROPOSED:
+                raise Conflict(f"任务当前是 {task['state']}，只有 {State.PROPOSED} 的任务能带入项目")
+            db.execute("INSERT OR REPLACE INTO inputs VALUES (?, ?, ?, ?, ?)",
+                       (task_id, sha256, size, files, _dump(context)))
+            self._event(db, task_id, Actor.HUMAN, "input", {"sha256": sha256, "size": size, "files": files})
+
+    def input(self, task_id: int) -> dict[str, Any] | None:
+        row = self.store.db.execute("SELECT * FROM inputs WHERE task_id = ?", (task_id,)).fetchone()
+        return {**dict(row), "context": json.loads(row["context"])} if row else None
+
+    def input_path(self, task_id: int, sha256: str) -> Path:
+        return self.inputs / f"task-{task_id}-{sha256}.tar"
+
+    def input_data(self, task_id: int) -> bytes | None:
+        """读出归档并核对。没有带入项目返回 None。"""
+        if not (record := self.input(task_id)):
+            return None
+        try:
+            data = self.input_path(task_id, record["sha256"]).read_bytes()
+        except OSError:
+            raise Conflict(f"读不到任务 {task_id} 带入的项目归档") from None
+        if hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise Conflict(f"任务 {task_id} 带入的项目归档与记录不一致")
+        return data
+
     def approvable(self, task_id: int, version: int) -> tuple[dict[str, Any], str]:
         """不改任何东西地检查能否批准，返回契约和模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
-        contract = self._check_approval(task, version)
+        contract = self._check_approval(task, version, self.input(task_id))
         if task["state"] != State.PROPOSED:
             raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.PROPOSED}")
         return contract, task["profile"]
 
     @staticmethod
-    def _check_approval(task: sqlite3.Row, version: int) -> dict[str, Any]:
+    def _check_approval(task: sqlite3.Row, version: int, record: dict | None) -> dict[str, Any]:
         if task["contract_version"] != version:
             raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
         contract = json.loads(task["contract"])
-        contracts.check_complete(contract)
+        contracts.check_complete(contract, record is not None)
         return contract
 
-    def approve(self, task_id: int, version: int) -> None:
+    def approve(self, task_id: int, version: int, probed: str | None = None) -> None:
         """批准指定版本的契约。版本不符说明人看到的不是最新内容。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
-            self._check_approval(task, version)
+            record = self.input(task_id)
+            self._check_approval(task, version, record)
+            if probed is not None and probed != (record["sha256"] if record else ""):
+                raise Conflict("试跑期间带入的项目换过了，请重新批准")
             self._move(db, task, State.READY, Actor.HUMAN, {"contract_version": version},
                        require=State.PROPOSED)
 
@@ -151,11 +185,11 @@ class Kernel:
     def reopenable(self, task_id: int, **changes: Any) -> str:
         """不改任何东西地检查能否重开，返回模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
-        self._check_reopen(task, **changes)
+        self._check_reopen(task, self.input(task_id), **changes)
         return task["profile"]
 
     @staticmethod
-    def _check_reopen(task: sqlite3.Row, budget_micros: int | None = None,
+    def _check_reopen(task: sqlite3.Row, record: dict | None, budget_micros: int | None = None,
                       contract: dict[str, Any] | None = None, lead_tier: str | None = None,
                       worker_tier: str | None = None) -> tuple[str, str]:
         if budget_micros is not None:
@@ -165,7 +199,7 @@ class Kernel:
         if budget_micros is not None and budget_micros < task["budget_micros"]:
             raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
         if contract is not None:
-            contracts.check_complete(contract)
+            contracts.check_complete(contract, record is not None)
         template = PROFILES[task["profile"]]
         tiers = (_tier(template, "主模型档位", task["lead_tier"] if lead_tier is None else lead_tier),
                  _tier(template, "干活模型档位", task["worker_tier"] if worker_tier is None else worker_tier))
@@ -185,7 +219,7 @@ class Kernel:
         with self.store.write() as db:
             task = self._task(db, task_id)
             lead_tier, worker_tier = self._check_reopen(
-                task, budget_micros, contract, lead_tier, worker_tier)
+                task, self.input(task_id), budget_micros, contract, lead_tier, worker_tier)
             data = {"budget_micros": budget_micros,
                     "lead_tier": lead_tier, "worker_tier": worker_tier}
             self._move(db, task, State.READY, Actor.HUMAN, data, require=State.FAILED)
@@ -346,7 +380,7 @@ class Kernel:
     @staticmethod
     def _items(task: sqlite3.Row, kind: str, results: Any) -> dict[str, str]:
         """结果必须与这一类验收项一一对应。返回 {id: 描述}。"""
-        items = {i["id"]: i["description"]
+        items = {i["id"]: ("（回归）" if i.get("regression") else "") + i["description"]
                  for i in json.loads(task["contract"])["acceptance"] if i["kind"] == kind}
         if not isinstance(results, dict) or set(results) != set(items) \
                 or not all(type(v) is bool for v in results.values()):
@@ -363,6 +397,7 @@ class Kernel:
     def task(self, task_id: int) -> dict[str, Any]:
         db = self.store.db
         view = self._view(self._task(db, task_id))
+        view["input"] = self.input(task_id)
 
         def rows(table: str) -> list[dict[str, Any]]:
             found = db.execute(f"SELECT * FROM {table} WHERE task_id = ? ORDER BY id", (task_id,))

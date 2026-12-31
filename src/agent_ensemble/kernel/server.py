@@ -1,11 +1,16 @@
 """内核的 HTTP 接口：人的操作，加上给执行者的 /v1/run/*（见 run_api.py）。调度和验收程序不对外开放。"""
 
+import asyncio
+import hashlib
 import hmac
 import json
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
+from .. import project
 from . import run_api
 from .dispatcher import Dispatcher, ServiceError
 from .drafter import DraftFailed, Drafter
@@ -122,6 +127,45 @@ async def set_contract(request: web.Request) -> web.Response:
     return _task(request, task_id)
 
 
+@routes.put(TASK + "/input")
+async def set_input(request: web.Request) -> web.Response:
+    """流式收下项目的 tar，检查后存起来。context 参数是起草时要给模型看的文件。"""
+    kernel, task_id = _target(request)
+    if kernel.task(task_id)["state"] != State.PROPOSED:
+        raise Conflict(f"只有 {State.PROPOSED} 的任务能带入项目")
+    context = request.query.getall("context", [])
+    if len(context) > project.MAX_CONTEXT:
+        raise ValueError(f"context 最多 {project.MAX_CONTEXT} 个")
+    kernel.inputs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=kernel.inputs, prefix=".tmp-") as tmp:
+        received, total = Path(tmp) / "upload.tar", 0
+        with open(received, "wb") as f:
+            async for chunk in request.content.iter_chunked(1 << 20):
+                if (total := total + len(chunk)) > project.MAX_TAR:
+                    raise ValueError(f"项目超过大小上限 {project.MAX_BYTES >> 20} MiB")
+                f.write(chunk)
+        data, files, size, names = await asyncio.to_thread(lambda: project.check(received.read_bytes()))
+        if missing := [p for p in context if p not in names]:
+            raise ValueError("项目里没有这些文件：" + "、".join(missing))
+        sha256 = hashlib.sha256(data).hexdigest()
+        (Path(tmp) / "clean.tar").write_bytes(data)
+        (Path(tmp) / "clean.tar").replace(kernel.input_path(task_id, sha256))
+    kernel.set_input(task_id, sha256, size, files, context)
+    for old in kernel.inputs.glob(f"task-{task_id}-*.tar"):
+        if old != kernel.input_path(task_id, kernel.input(task_id)["sha256"]):
+            old.unlink(missing_ok=True)
+    return _task(request, task_id)
+
+
+@routes.get(TASK + "/input")
+async def get_input(request: web.Request) -> web.Response:
+    kernel, task_id = _target(request)
+    kernel.task(task_id)
+    if (data := kernel.input_data(task_id)) is None:
+        raise NotFound(f"任务 {task_id} 没有带入项目")
+    return web.Response(body=data, content_type="application/x-tar")
+
+
 @routes.post(TASK + "/draft")
 async def draft(request: web.Request) -> web.Response:
     _, task_id = _target(request)
@@ -136,8 +180,11 @@ async def draft(request: web.Request) -> web.Response:
 async def approve(request: web.Request) -> web.Response:
     kernel, task_id = _target(request)
     version = (await _body(request, {"version"}))["version"]
-    await _probe(request, *kernel.approvable(task_id, version))
-    kernel.approve(task_id, version)  # 试跑期间契约或状态变了，这里会拒绝
+    contract, profile = kernel.approvable(task_id, version)
+    record = kernel.input(task_id)
+    await _probe(request, contract, profile, kernel.input_data(task_id))
+    # 试跑期间契约、项目或状态变了，这里会拒绝
+    kernel.approve(task_id, version, record["sha256"] if record else "")
     return _task(request, task_id)
 
 
@@ -162,7 +209,7 @@ async def reopen(request: web.Request) -> web.Response:
     changes = await _body(request, set(), optional)
     if changes.get("contract") is not None:
         profile = kernel.reopenable(task_id, **changes)
-        await _probe(request, changes["contract"], profile)
+        await _probe(request, changes["contract"], profile, kernel.input_data(task_id))
     kernel.reopen(task_id, **changes)
     return _task(request, task_id)
 
@@ -175,11 +222,30 @@ async def review(request: web.Request) -> web.Response:
     return _task(request, task_id)
 
 
-async def _probe(request: web.Request, contract: dict, profile: str) -> None:
-    """冻结之前先试跑：在没有任何产物时就能通过的程序项，判断不了做没做。"""
+async def _probe(request: web.Request, contract: dict, profile: str, base: bytes | None) -> None:
+    """冻结之前先试跑：在没有任何产物时就能通过的程序项，判断不了做没做。
+
+    带入项目时在原项目上试跑；回归项反过来，现在就必须通过。
+    """
     if not (verifier := request.app.get(VERIFIER)):
         return
-    if passed := await verifier.probe(contract, profile):
-        names = "、".join(f"[{i['id']}] {i['description']}" for i in contract["acceptance"] if i["id"] in passed)
-        raise Conflict(f"没有批准：以下验收项在没有任何产物时也能通过：{names}。"
-                       "请让命令依赖产物，例如在前面加 test -e <产物路径> && ，改好后再批准")
+    evidence: dict[str, dict] = {}
+    passed = await verifier.probe(contract, profile, base, evidence)
+    items = [i for i in contract["acceptance"] if i["kind"] == "program"]
+
+    def names(found: list[dict]) -> str:
+        return "、".join(f"[{i['id']}] {i['description']}" for i in found)
+
+    if broken := [i for i in items if i.get("regression") and i["id"] not in passed]:
+        output = "".join(
+            f"\n[{i['id']}] 退出码 {e['exit_code']}" + ("，超时" if e["timed_out"] else "")
+            + f"\n{(e['stdout'] + e['stderr'])[-1000:]}"
+            for i in broken if (e := evidence.get(i["id"])))
+        raise Conflict(f"没有批准：以下回归项在原项目上就没通过：{names(broken)}。"
+                       f"回归项只能是现在就能通过的检查{output}")
+    if vacuous := [i for i in items if not i.get("regression") and i["id"] in passed]:
+        where = "在还没做任何修改的原项目上" if base is not None else "在没有任何产物时"
+        raise Conflict(f"没有批准：以下验收项{where}也能通过：{names(vacuous)}。"
+                       + ("请让命令检查这次要做的改动；原本就该通过的检查请标 regression"
+                          if base is not None else
+                          "请让命令依赖产物，例如在前面加 test -e <产物路径> && ，改好后再批准"))

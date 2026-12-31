@@ -46,7 +46,10 @@ def check_shape(c: Any) -> None:
         if kind not in KINDS:
             raise InvalidContract(f"第 {i} 个验收项的 kind 必须是 program 或 human")
         required = {"id", "kind", "description"} | ({"command"} if kind == "program" else set())
-        if set(item) != required or not all(_text(item[k]) for k in required):
+        optional = {"regression"} if kind == "program" else set()
+        if not isinstance(item.get("regression", False), bool):
+            raise InvalidContract(f"第 {i} 个验收项的 regression 必须是 true 或 false")
+        if not required <= set(item) <= required | optional or not all(_text(item[k]) for k in required):
             raise InvalidContract(f"第 {i} 个验收项必须且只能包含：{', '.join(sorted(required))}")
         command = item.get("command", "")
         if "\0" in command or len(command.encode("utf-8", "replace")) > MAX_COMMAND:
@@ -80,8 +83,13 @@ def _check_files(files: Any) -> None:
         raise InvalidContract("check_files 合计不能超过 1 MiB")
 
 
-def check_complete(c: dict[str, Any]) -> None:
+def check_complete(c: dict[str, Any], has_input: bool = False) -> None:
     """批准前的检查：没有验收项就无法判定完成。"""
     check_shape(c)
     if not c.get("acceptance"):
         raise InvalidContract("至少需要一个验收项")
+    if any(i.get("regression") for i in c["acceptance"]):
+        if not has_input:
+            raise InvalidContract("只有带入已有项目的任务才能用 regression")
+        if all(i.get("regression") for i in c["acceptance"]):
+            raise InvalidContract("至少需要一个不带 regression 的验收项，否则什么都不做也算完成")

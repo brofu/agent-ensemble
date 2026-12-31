@@ -1,6 +1,7 @@
 """命令行工具 ens。"""
 
 import argparse
+import difflib
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败"
                  "released": "已释放"}
 HOST, PORT = "127.0.0.1", 8700
 PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
+DRAFT_WAIT = 700  # 起草最多调两次模型，每次 300 秒
 OUTPUT_LINES = 10
 
 
@@ -72,7 +74,7 @@ def call(method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
             message = json.load(e)["error"]
         except (ValueError, KeyError, TypeError):
             message = f"内核返回错误 {e.code}"
-        sys.exit(f"失败：{message}")
+        sys.exit(f"失败：{clean(str(message))}")
     except urllib.error.URLError as e:
         sys.exit(f"连不上内核（{e.reason}）。请先运行：ens serve")
 
@@ -83,7 +85,7 @@ def money(micros: int) -> str:
 
 def line(t: dict[str, Any]) -> str:
     reason = f"（{t['reason']}）" if t["reason"] else ""
-    goal = t["contract"]["goal"].strip().splitlines()[0][:50]
+    goal = clean(t["contract"]["goal"].strip().splitlines()[0][:50])
     return (f"T{t['id']}  {STATE_NAMES[t['state']]}{reason}  花费 ${t['spent_micros'] / 1_000_000:.4f} / 预算 {money(t['budget_micros'])}"
             f"  尝试 {t['attempts_used']}/{t['max_attempts']}  {goal}")
 
@@ -93,18 +95,23 @@ def size(n: int) -> str:
 
 
 def show_delivery(run_id: int, delivery: dict[str, Any]) -> None:
-    print(f"    自述：{delivery.get('summary', '')}")
+    print(f"    自述：{indent(delivery.get('summary', ''))}")
     for issue in delivery.get("known_issues", []):
-        print(f"    遗留问题：{issue}")
+        print(f"    遗留问题：{indent(issue)}")
     for a in delivery.get("artifacts", []):
         skipped = a["skipped"]["total"]
-        print(f"    产物 {a['path']} -> {home() / 'artifacts' / f'run-{run_id}' / a['file']}"
+        print(f"    产物 {clean(a['path'])} -> {home() / 'artifacts' / f'run-{run_id}' / a['file']}"
               f"（{size(a['size'])}，sha256 {a['sha256'][:12]}" + (f"，跳过 {skipped} 项" if skipped else "") + "）")
 
 
 def clean(text: str) -> str:
     """来自沙箱和模型的文字：去掉控制字符，免得操纵终端。"""
     return "".join(c if c.isprintable() or c in "\n\t" else "\ufffd" for c in text)
+
+
+def indent(text: str) -> str:
+    """过 clean() 并缩进续行，免得模型的文字冒充别的行。"""
+    return clean(text).replace("\n", "\n      ")
 
 
 def acceptance(t: dict[str, Any], run_id: int) -> tuple[dict, dict, dict, str]:
@@ -125,7 +132,7 @@ def acceptance(t: dict[str, Any], run_id: int) -> tuple[dict, dict, dict, str]:
 def show_acceptance(t: dict[str, Any], run_id: int) -> None:
     results, evidence, items, comment = acceptance(t, run_id)
     for id, ok in results.items():
-        print(f"    验收 [{id}] {'通过' if ok else '不通过'}  {items.get(id, '')}")
+        print(f"    验收 [{clean(id)}] {'通过' if ok else '不通过'}  {clean(items.get(id, ''))}")
         if ok or not (e := evidence.get(id)):
             continue
         if "exit_code" in e:
@@ -147,22 +154,26 @@ def judging(t: dict[str, Any]) -> tuple[int, list[dict]] | None:
     return run_id, [i for i in t["contract"]["acceptance"] if i["kind"] == "human"]
 
 
-def show_contract(t: dict[str, Any], *, files: bool = False) -> None:
-    c = t["contract"]
-    print(f"契约第 {t['contract_version']} 版\n  目标：{c['goal']}")
+def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
+    """给人看的契约。内容可能来自模型：过 clean()，续行缩进，免得冒充别的行。"""
+    rows = [f"目标：{c['goal']}"]
     for key, label in (("non_goals", "不做"), ("constraints", "约束"), ("assumptions", "假设")):
-        for text in c.get(key, []):
-            print(f"  {label}：{text}")
+        rows += [f"{label}：{text}" for text in c.get(key, [])]
     for item in c.get("acceptance", []):
         check = f"  $ {item['command']}" if item["kind"] == "program" else "  （由你判断）"
-        print(f"  验收 [{item['id']}] {item['description']}{check}")
+        rows.append(f"验收 [{item['id']}] {item['description']}{check}")
     if not c.get("acceptance"):
-        print("  验收：还没有，批准前必须补上")
+        rows.append("验收：还没有，批准前必须补上")
+    lines = [line for row in rows for line in ("  " + clean(row).replace("\n", "\n    ")).split("\n")]
     for path, text in c.get("check_files", {}).items():
-        print(f"  检查文件 {path}（{size(len(text.encode()))}）")
+        lines.append(f"  检查文件 {path}（{size(len(text.encode()))}）")
         if files:  # 批准的人要看到内容
-            for row in clean(text).splitlines():
-                print(f"    | {row}")
+            lines += [f"    | {row}" for row in clean(text).splitlines()]
+    return lines
+
+
+def show_contract(t: dict[str, Any], *, files: bool = False) -> None:
+    print(f"契约第 {t['contract_version']} 版", *contract_lines(t["contract"], files), sep="\n")
 
 
 def show(t: dict[str, Any]) -> None:
@@ -172,7 +183,7 @@ def show(t: dict[str, Any]) -> None:
     print(f"  档位：主模型 {t['lead_tier']}，干活模型 {t['worker_tier']}")
     show_contract(t)
     for q in t["questions"]:
-        print(f"  提问：{q['question']}\n  答复：{q['answer'] or '等待你答复'}")
+        print(f"  提问：{indent(q['question'])}\n  答复：{indent(q['answer'] or '等待你答复')}")
     for r in t["runs"]:
         reason = f"（{r['reason']}）" if r["reason"] else ""
         print(f"  Run {r['id']}：主模型 {r['lead_model']}，干活模型 {r['worker_model']}，"
@@ -186,7 +197,7 @@ def show(t: dict[str, Any]) -> None:
         show_acceptance(t, r["id"])
     if waiting := judging(t):
         for item in waiting[1]:
-            print(f"  待你判定 [{item['id']}] {item['description']}")
+            print(f"  待你判定 [{clean(item['id'])}] {clean(item['description'])}")
         print(f"  判定：ens accept T{t['id']}，或 ens reject T{t['id']} \"意见\"")
     print("历史")
     for e in t["events"]:
@@ -245,16 +256,46 @@ def tiers(a: argparse.Namespace) -> dict[str, str]:
 
 
 def new(a: argparse.Namespace) -> None:
-    show(call("POST", "/v1/tasks", {
+    t = call("POST", "/v1/tasks", {
         "goal": a.goal, "budget_micros": a.budget, "profile": a.profile,
-        "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)}))
+        "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)})
+    show(t)
+    print(f"可以让模型起草契约：ens draft T{t['id']}")
+
+
+def draft(a: argparse.Namespace) -> None:
+    old = call("GET", f"/v1/tasks/{a.id}")
+    print(f"正在请 {TIERS[old['lead_tier']]} 起草（可能要几分钟）……", flush=True)
+    body = {"version": old["contract_version"], "feedback": a.feedback}
+    t = call("POST", f"/v1/tasks/{a.id}/draft", body, DRAFT_WAIT)
+    show_contract(t, files=True)
+    if old["contract"]["acceptance"]:  # 首次起草没有可比的上一版
+        print(f"\n相比第 {old['contract_version']} 版的变化：")
+        diff = list(difflib.unified_diff(
+            contract_lines(old["contract"], True), contract_lines(t["contract"], True),
+            f"第 {old['contract_version']} 版", f"第 {t['contract_version']} 版", lineterm=""))
+        print(*diff or ["（没有变化）"], sep="\n")
+    if t["questions"]:
+        print("\n模型的问题（要回答就写进修改意见）：")
+        for q in t["questions"]:
+            print("  - " + clean(q).replace("\n", "\n    "))
+    print(f"\n起草的花费记在任务上：已入账 ${t['spent_micros'] / 1_000_000:.4f} / 预算 {money(t['budget_micros'])}"
+          f"（入账有延迟，稍后用 ens status T{a.id} 查看）")
+    print(f"下一步：ens draft T{a.id} \"修改意见\" 再起草；"
+          f"ens contract T{a.id} > 文件，改好后 ens contract T{a.id} --set 文件；或 ens approve T{a.id}")
+
+
+def readable_json(value: Any) -> str:
+    """不可见字符写成 \\u 转义：内容不变，也操纵不了终端。"""
+    text = json.dumps(value, ensure_ascii=False, indent=2)
+    return "".join(c if c.isprintable() or c == "\n" else json.dumps(c)[1:-1] for c in text)
 
 
 def contract(a: argparse.Namespace) -> None:
     if a.set:
         show_contract(call("PUT", f"/v1/tasks/{a.id}/contract", {"contract": read_contract(a.set)}))
     else:
-        print(json.dumps(call("GET", f"/v1/tasks/{a.id}")["contract"], ensure_ascii=False, indent=2))
+        print(readable_json(call("GET", f"/v1/tasks/{a.id}")["contract"]))
 
 
 def approve(a: argparse.Namespace) -> None:
@@ -319,7 +360,7 @@ def accept(a: argparse.Namespace) -> None:
     show_delivery(run_id, t["runs"][-1]["delivery"])
     show_acceptance(t, run_id)
     for item in items:
-        print(f"    待你判定 [{item['id']}] {item['description']}")
+        print(f"    待你判定 [{clean(item['id'])}] {clean(item['description'])}")
     if not a.yes:
         try:
             confirmed = input("把以上人工项全部判为通过？[y/N] ").strip().lower() == "y"
@@ -410,6 +451,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--attempts", type=int, default=3, help="最多尝试几次")
     s.add_argument("--timeout", type=int, default=60, help="每次执行的时长上限，分钟")
     add_tiers(s, "用模板默认值")
+    s = add("draft", draft, "让模型起草或修改契约")
+    s.add_argument("feedback", nargs="?", default="", help="修改意见")
     s = add("contract", contract, "查看或修改契约（JSON）")
     s.add_argument("--set", metavar="文件", help="用文件内容替换契约，- 表示标准输入")
     s = add("approve", approve, "批准并冻结契约")

@@ -86,6 +86,10 @@ class Model:
                 self.count += 1
                 content.append({"type": "tool_use", "id": f"toolu_{self.count:04d}",
                                 "name": SHORT.get(name, name), "input": args})
+        if not body.get("stream"):  # 起草契约用的是非流式请求
+            return web.json_response({
+                "id": f"msg_{self.count}", "type": "message", "role": "assistant", "model": body["model"],
+                "content": content, "stop_reason": stop, "stop_sequence": None, "usage": dict(self.usage)})
         return await self.stream(request, body["model"], content, stop)
 
     async def stream(self, request, model, content, stop):

@@ -148,6 +148,7 @@ class Dispatcher:
         self.meter_task: asyncio.Task | None = None
         self.next_meter = 0.0
         self.stale: set[int] = set()  # 上次内核可能没来得及停用 key 的任务
+        self.drafting: set[int] = set()  # 正在起草契约的任务
 
     # ---- 启停 ----
 
@@ -488,6 +489,8 @@ class Dispatcher:
             return f"上次失败，约 {remaining:.0f} 秒后重试"
         if any(live.task_id == task["id"] for live in self.lives.values()) or task["id"] in self.stale:
             return "等上一次执行的环境清理完"
+        if task["id"] in self.drafting:
+            return "等起草结束"
         if len(runs) >= self.config.max_runs:
             return f"等空闲名额（同时最多 {self.config.max_runs} 个 Run）"
         return f"调度器无法启动：{self.blocked}" if self.blocked else "等待调度"
@@ -500,7 +503,7 @@ class Dispatcher:
 
     async def _schedule(self) -> None:
         # 旧 Run 清理完（含停用 key）才开新的，迟到的停用误伤不到新 Run
-        cleaning = self.stale | {live.task_id for live in self.lives.values()}
+        cleaning = self.stale | self.drafting | {live.task_id for live in self.lives.values()}
         ready = [t for t in self.kernel.tasks() if t["state"] == State.READY]
         open_runs = {run["task_id"]: run["id"] for run in self.kernel.open_runs()}
         fresh = []

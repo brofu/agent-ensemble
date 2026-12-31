@@ -19,6 +19,7 @@ class Actor(StrEnum):
     SCHEDULER = "scheduler"
     RUN = "run"  # 执行者，只能提出请求
     VERIFIER = "verifier"
+    MODEL = "model"  # 起草契约；不能触发任何状态转移
 
 
 class Reason(StrEnum):

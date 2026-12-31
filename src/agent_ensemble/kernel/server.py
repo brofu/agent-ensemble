@@ -8,12 +8,14 @@ from aiohttp import web
 
 from . import run_api
 from .dispatcher import Dispatcher, ServiceError
+from .drafter import DraftFailed, Drafter
 from .kernel import Conflict, Kernel, NotFound
 from .states import IllegalTransition, State
 from .verifier import Verifier
 
 KERNEL = web.AppKey("kernel", Kernel)
 VERIFIER = web.AppKey("verifier", Verifier)
+DRAFTER = web.AppKey("drafter", Drafter)
 MAX_BODY = 8 << 20  # 契约里有 check_files
 
 
@@ -39,6 +41,8 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -
             return web.json_response({"error": str(e)}, status=409)
         except (ValueError, TypeError) as e:
             return web.json_response({"error": str(e)}, status=400)
+        except DraftFailed as e:
+            return web.json_response({"error": str(e)}, status=502)
         except ServiceError as e:
             return web.json_response({"error": f"沙箱服务不可用（{e}），这次操作没有执行，请稍后重试"}, status=503)
 
@@ -49,6 +53,7 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -
         app[run_api.DISPATCHER] = dispatcher
         app.add_routes(run_api.routes)
         app[VERIFIER] = Verifier(dispatcher)
+        app[DRAFTER] = Drafter(dispatcher)
         app.cleanup_ctx.append(_dispatching)
     return app
 
@@ -115,6 +120,16 @@ async def set_contract(request: web.Request) -> web.Response:
     kernel, task_id = _target(request)
     kernel.set_contract(task_id, (await _body(request, {"contract"}))["contract"])
     return _task(request, task_id)
+
+
+@routes.post(TASK + "/draft")
+async def draft(request: web.Request) -> web.Response:
+    _, task_id = _target(request)
+    body = await _body(request, {"version"}, {"feedback"})
+    if not (drafter := request.app.get(DRAFTER)):
+        raise Conflict("这个内核没有接 LLM Proxy，不能起草")
+    questions = await drafter.draft(task_id, body["version"], body.get("feedback", ""))
+    return web.json_response({**_view(request, request.app[KERNEL].task(task_id)), "questions": questions})
 
 
 @routes.post(TASK + "/approve")

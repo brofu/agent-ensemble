@@ -65,7 +65,8 @@ async def list_tasks(request: web.Request) -> web.Response:
 @routes.post("/v1/tasks")
 async def create(request: web.Request) -> web.Response:
     kernel = request.app[KERNEL]
-    body = await _body(request, {"goal", "budget_micros"}, {"profile", "max_attempts", "timeout_s"})
+    body = await _body(request, {"goal", "budget_micros"},
+                       {"profile", "max_attempts", "timeout_s", "lead_tier", "worker_tier"})
     return _task(kernel, kernel.create_project(**body))
 
 
@@ -105,5 +106,6 @@ async def cancel(request: web.Request) -> web.Response:
 @routes.post(TASK + "/reopen")
 async def reopen(request: web.Request) -> web.Response:
     kernel, task_id = _target(request)
-    kernel.reopen(task_id, **await _body(request, set(), {"budget_micros", "contract"}))
+    optional = {"budget_micros", "contract", "lead_tier", "worker_tier"}
+    kernel.reopen(task_id, **await _body(request, set(), optional))
     return _task(kernel, task_id)

@@ -7,10 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from . import contract as contracts
+from .profiles import PROFILES, TIERS, Profile
 from .states import RETRYABLE, Actor, Reason, State, check
 from .store import Store
-
-PROFILES = ("coding", "research")
 
 
 class NotFound(LookupError):
@@ -39,6 +38,12 @@ def _nonempty(name: str, value: Any) -> None:
         raise ValueError(f"{name} 不能为空")
 
 
+def _tier(profile: Profile, name: str, value: Any) -> str:
+    if not isinstance(value, str) or value not in profile.tiers:
+        raise ValueError(f"{name}必须是以下之一：{'、'.join(profile.tiers)}")
+    return value
+
+
 class Kernel:
     def __init__(self, path: Path | str):
         self.store = Store(path)
@@ -52,14 +57,20 @@ class Kernel:
         profile: str = "coding",
         max_attempts: int = 3,
         timeout_s: int = 3600,
+        lead_tier: str | None = None,
+        worker_tier: str | None = None,
     ) -> int:
         """新建 project 及其根任务，返回根任务编号。"""
         _nonempty("目标", goal)
         _positive("预算", budget_micros)
         _positive("尝试次数", max_attempts)
         _positive("时长上限", timeout_s)
-        if profile not in PROFILES:
+        if not isinstance(profile, str) or profile not in PROFILES:
             raise ValueError(f"模板必须是以下之一：{'、'.join(PROFILES)}")
+        template = PROFILES[profile]
+        lead_tier = _tier(template, "主模型档位", template.lead if lead_tier is None else lead_tier)
+        worker_tier = _tier(
+            template, "干活模型档位", template.worker if worker_tier is None else worker_tier)
         with self.store.write() as db:
             name = goal.strip().splitlines()[0][:80]
             project = db.execute(
@@ -67,9 +78,10 @@ class Kernel:
             ).lastrowid
             task = db.execute(
                 "INSERT INTO tasks(project_id, state, contract, profile, budget_micros,"
-                " max_attempts, timeout_s, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project, State.PROPOSED, _dump(contracts.draft(goal)), profile, budget_micros,
-                 max_attempts, timeout_s, _now()),
+                 max_attempts, timeout_s, lead_tier, worker_tier, _now()),
             ).lastrowid
             self._event(db, task, Actor.HUMAN, "created", to_state=State.PROPOSED)
         return task
@@ -117,8 +129,10 @@ class Kernel:
         task_id: int,
         budget_micros: int | None = None,
         contract: dict[str, Any] | None = None,
+        lead_tier: str | None = None,
+        worker_tier: str | None = None,
     ) -> None:
-        """重开失败的任务，可同时提高预算、修改契约。尝试次数重新计算。"""
+        """重开失败的任务，可同时提高预算、修改契约、更换模型档位。尝试次数重新计算。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
             if budget_micros is not None:
@@ -129,13 +143,20 @@ class Kernel:
                 raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
             if contract is not None:
                 contracts.check_complete(contract)
-            self._move(db, task, State.READY, Actor.HUMAN, {"budget_micros": budget_micros},
-                       require=State.FAILED)
+            template = PROFILES[task["profile"]]
+            lead_tier = _tier(
+                template, "主模型档位", task["lead_tier"] if lead_tier is None else lead_tier)
+            worker_tier = _tier(
+                template, "干活模型档位", task["worker_tier"] if worker_tier is None else worker_tier)
+            data = {"budget_micros": budget_micros,
+                    "lead_tier": lead_tier, "worker_tier": worker_tier}
+            self._move(db, task, State.READY, Actor.HUMAN, data, require=State.FAILED)
             if contract is not None:
                 self._save_contract(db, task, contract)
             db.execute(
-                "UPDATE tasks SET attempts_used = 0, budget_micros = ? WHERE id = ?",
-                (budget_micros or task["budget_micros"], task_id),
+                "UPDATE tasks SET attempts_used = 0, budget_micros = ?, lead_tier = ?,"
+                " worker_tier = ? WHERE id = ?",
+                (budget_micros or task["budget_micros"], lead_tier, worker_tier, task_id),
             )
 
     # ---- 调度器 ----
@@ -150,7 +171,9 @@ class Kernel:
                 return run["id"]
             check(State(task["state"]), State.RUNNING, Actor.SCHEDULER)
             run_id = db.execute(
-                "INSERT INTO runs(task_id, started_at) VALUES (?, ?)", (task_id, _now())
+                "INSERT INTO runs(task_id, lead_model, worker_model, started_at)"
+                " VALUES (?, ?, ?, ?)",
+                (task_id, TIERS[task["lead_tier"]], TIERS[task["worker_tier"]], _now()),
             ).lastrowid
             db.execute("UPDATE tasks SET attempts_used = attempts_used + 1 WHERE id = ?", (task_id,))
             self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run_id)

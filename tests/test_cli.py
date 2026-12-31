@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -11,6 +12,9 @@ import urllib.request
 import pytest
 
 from agent_ensemble import cli
+from agent_ensemble.kernel.kernel import Kernel
+from agent_ensemble.kernel.profiles import TIERS
+from agent_ensemble.kernel.states import Reason
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -80,8 +84,14 @@ def test_api_needs_the_token(ens):
     ("/v1/tasks", b'{"goal": "x", "budget_micros": true}'),
     ("/v1/tasks", b'{"goal": 1, "budget_micros": 1}'),
     ("/v1/tasks", b'{"goal": "x", "budget_micros": 1, "profile": []}'),
+    ("/v1/tasks", b'{"goal": "x", "budget_micros": 1, "lead_tier": "opus"}'),
+    ("/v1/tasks", b'{"goal": "x", "budget_micros": 1, "worker_tier": 1}'),
+    ("/v1/tasks/1/reopen", b'{"lead_tier": "opus"}'),
+    ("/v1/tasks/1/reopen", b'{"worker_tier": []}'),
 ])
 def test_bad_requests_get_400(ens, path, body):
+    if path.endswith("/reopen"):
+        ens("new", "x", "--budget", "1")  # 保证 T1 存在，单独运行本测试时也成立
     token = (ens.home / "token").read_text()
     request = urllib.request.Request(f"http://{cli.HOST}:{cli.PORT}{path}", data=body, method="POST",
                                      headers={"Authorization": f"Bearer {token}"})
@@ -93,3 +103,44 @@ def test_bad_requests_get_400(ens, path, body):
 @pytest.mark.parametrize("bad", ["0", "-1", "NaN", "inf", "abc", "0.0000001"])
 def test_bad_budget(ens, bad):
     assert ens("new", "x", f"--budget={bad}")[0] == 2
+
+
+def test_model_tiers_and_runs(ens, tmp_path):
+    code, out = ens("new", "选模型", "--budget", "5", "--lead", "light")
+    assert code == 0 and "主模型 light，干活模型 standard" in out
+    task = out.split()[0]
+    number = int(task.removeprefix("T"))
+    assert ens("new", "x", "--budget", "5", "--worker", "opus")[0] == 2
+
+    contract = json.loads(ens("contract", task)[1])
+    contract["acceptance"].append({"id": "ok", "kind": "human", "description": "可以"})
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(contract))
+    assert ens("contract", task, "--set", str(path))[0] == 0
+    assert ens("approve", task, "--yes")[0] == 0
+
+    # 调度不对外开放，直接用内核开 Run
+    kernel = Kernel(ens.home / "kernel.db")
+    try:
+        kernel.fail_run(kernel.start_run(number), Reason.MODEL_REFUSED)
+        assert ens("reopen", task, "--lead", "strong", "--worker", "light")[0] == 0
+        kernel.start_run(number)
+    finally:
+        kernel.store.close()
+    out = ens("status", task)[1]
+    assert "主模型 strong，干活模型 light" in out
+    assert f"主模型 {TIERS['light']}，干活模型 {TIERS['standard']}，结果 失败（" in out
+    assert f"主模型 {TIERS['strong']}，干活模型 {TIERS['light']}，结果 未结束" in out
+
+
+def test_serve_refuses_an_old_database(tmp_path):
+    path = tmp_path / "kernel.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
+    db.close()
+    before = path.read_bytes()
+    r = subprocess.run(
+        [sys.executable, "-c", "from agent_ensemble.cli import main; main()", "serve"],
+        env={**os.environ, "ENS_HOME": str(tmp_path)}, capture_output=True, text=True, timeout=30)
+    assert r.returncode != 0 and "启动失败" in r.stderr and "Traceback" not in r.stderr
+    assert path.read_bytes() == before

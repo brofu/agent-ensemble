@@ -29,7 +29,7 @@
 ```bash
 uv sync
 uv run ens serve                              # 终端一：启动内核
-uv run ens new "导出 CSV" --budget 5          # 终端二
+uv run ens new "导出 CSV" --budget 5          # 终端二；可加 --lead / --worker 选模型档位
 uv run ens contract T1 > contract.json        # 补上 acceptance 后：
 uv run ens contract T1 --set contract.json
 uv run ens approve T1

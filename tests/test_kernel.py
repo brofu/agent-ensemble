@@ -6,7 +6,9 @@ import pytest
 
 from agent_ensemble.kernel.contract import InvalidContract
 from agent_ensemble.kernel.kernel import Conflict, Kernel
+from agent_ensemble.kernel.profiles import TIERS
 from agent_ensemble.kernel.states import TRANSITIONS, Actor, IllegalTransition, Reason, State, check
+from agent_ensemble.kernel.store import SchemaMismatch
 
 CONTRACT = {
     "goal": "导出 CSV",
@@ -195,3 +197,70 @@ def test_records_survive_restart(tmp_path, k, ready):
     assert state(k, ready) == State.RUNNING
     k.submit(run, {"summary": "好"})
     assert json.dumps(k.task(ready), ensure_ascii=False)
+
+
+def tiers(k, task):
+    t = k.task(task)
+    return t["lead_tier"], t["worker_tier"]
+
+
+def models(k, task):
+    return [(r["lead_model"], r["worker_model"]) for r in k.task(task)["runs"]]
+
+
+def test_tiers_default_to_the_profile_and_can_be_chosen(k):
+    for profile in ("coding", "research"):
+        assert tiers(k, k.create_project("x", 1, profile)) == ("strong", "standard")
+    task = k.create_project("x", 1, lead_tier="light", worker_tier="strong")
+    assert tiers(k, task) == ("light", "strong")
+
+
+@pytest.mark.parametrize("bad", ["opus", "", "claude-opus-5-6", 1, [], {}, True])
+@pytest.mark.parametrize("field", ["lead_tier", "worker_tier"])
+def test_tiers_outside_the_profile_are_rejected(k, ready, field, bad):
+    with pytest.raises(ValueError):
+        k.create_project("x", 1, **{field: bad})
+    k.fail_run(k.start_run(ready), Reason.MODEL_REFUSED)
+    before = k.task(ready)
+    with pytest.raises(ValueError):
+        k.reopen(ready, **{field: bad})
+    assert k.task(ready) == before and len(k.tasks()) == 1
+
+
+def test_reopen_can_change_tiers_without_rewriting_old_runs(k, ready):
+    first = k.start_run(ready)
+    k.ask(first, "?")
+    k.answer(ready, "好")
+    assert k.start_run(ready) == first
+    k.fail_run(first, Reason.MODEL_REFUSED)
+    old = (TIERS["strong"], TIERS["standard"])
+    assert models(k, ready) == [old]
+
+    k.reopen(ready, worker_tier="light")
+    assert tiers(k, ready) == ("strong", "light")
+    data = k.task(ready)["events"][-1]["data"]
+    assert (data["lead_tier"], data["worker_tier"]) == ("strong", "light")
+    k.start_run(ready)
+    assert models(k, ready) == [old, (TIERS["strong"], TIERS["light"])]
+
+
+@pytest.mark.parametrize("version", [0, 1, 3])
+def test_database_of_another_version_is_refused_untouched(tmp_path, version):
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")
+    db.execute(f"PRAGMA user_version = {version}")
+    db.commit()
+    db.close()
+    before = path.read_bytes()
+    with pytest.raises(SchemaMismatch):
+        Kernel(path)
+    assert path.read_bytes() == before
+
+
+def test_empty_database_file_is_initialised(tmp_path):
+    path = tmp_path / "empty.db"
+    path.touch()
+    kernel = Kernel(path)
+    assert kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 2
+    kernel.store.close()

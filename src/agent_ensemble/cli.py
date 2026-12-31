@@ -10,10 +10,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from .kernel.profiles import TIERS
+
 STATE_NAMES = {
     "proposed": "提议", "ready": "就绪", "running": "执行中", "accepting": "待验收",
     "waiting": "等待决定", "done": "完成", "failed": "失败", "cancelled": "已取消",
 }
+OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败", "cancelled": "已取消"}
 HOST, PORT = "127.0.0.1", 8700
 
 
@@ -88,9 +91,14 @@ def show_contract(t: dict[str, Any]) -> None:
 
 def show(t: dict[str, Any]) -> None:
     print(line(t))
+    print(f"  档位：主模型 {t['lead_tier']}，干活模型 {t['worker_tier']}")
     show_contract(t)
     for q in t["questions"]:
         print(f"  提问：{q['question']}\n  答复：{q['answer'] or '等待你答复'}")
+    for r in t["runs"]:
+        reason = f"（{r['reason']}）" if r["reason"] else ""
+        print(f"  Run {r['id']}：主模型 {r['lead_model']}，干活模型 {r['worker_model']}，"
+              f"结果 {OUTCOME_NAMES[r['outcome']]}{reason}")
     print("历史")
     for e in t["events"]:
         if e["kind"] == "contract":
@@ -114,17 +122,27 @@ def serve(_: argparse.Namespace) -> None:
 
     from .kernel.kernel import Kernel
     from .kernel.server import make_app
+    from .kernel.store import SchemaMismatch
     from .tokens import load_or_create
 
     token = load_or_create(home() / "token")
-    app = make_app(Kernel(home() / "kernel.db"), token)
+    try:
+        kernel = Kernel(home() / "kernel.db")
+    except SchemaMismatch as e:
+        sys.exit(f"启动失败：{e}。本版本不支持迁移，请把旧库移走，或用 ENS_HOME 指定新目录")
+    app = make_app(kernel, token)
     web.run_app(app, host=HOST, port=PORT, print=lambda _: print(f"内核已启动：http://{HOST}:{PORT}"))
+
+
+def tiers(a: argparse.Namespace) -> dict[str, str]:
+    """只带上用户指定了的档位。"""
+    return {k: v for k, v in (("lead_tier", a.lead), ("worker_tier", a.worker)) if v}
 
 
 def new(a: argparse.Namespace) -> None:
     show(call("POST", "/v1/tasks", {
         "goal": a.goal, "budget_micros": a.budget, "profile": a.profile,
-        "max_attempts": a.attempts, "timeout_s": a.timeout * 60}))
+        "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)}))
 
 
 def contract(a: argparse.Namespace) -> None:
@@ -164,7 +182,7 @@ def cancel(a: argparse.Namespace) -> None:
 
 
 def reopen(a: argparse.Namespace) -> None:
-    body: dict[str, Any] = {}
+    body: dict[str, Any] = tiers(a)
     if a.budget is not None:
         body["budget_micros"] = a.budget
     if a.contract:
@@ -183,6 +201,10 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument("id", type=task_id, help="任务编号，如 T1")
         return s
 
+    def add_tiers(s: argparse.ArgumentParser, default: str) -> None:
+        s.add_argument("--lead", choices=list(TIERS), help=f"主模型档位，省略则{default}")
+        s.add_argument("--worker", choices=list(TIERS), help=f"干活模型档位，省略则{default}")
+
     add("serve", serve, "启动内核", needs_id=False)
     s = add("new", new, "新建任务", needs_id=False)
     s.add_argument("goal", help="目标")
@@ -190,6 +212,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--profile", default="coding", help="环境模板：coding 或 research")
     s.add_argument("--attempts", type=int, default=3, help="最多尝试几次")
     s.add_argument("--timeout", type=int, default=60, help="每次执行的时长上限，分钟")
+    add_tiers(s, "用模板默认值")
     s = add("contract", contract, "查看或修改契约（JSON）")
     s.add_argument("--set", metavar="文件", help="用文件内容替换契约，- 表示标准输入")
     s = add("approve", approve, "批准并冻结契约")
@@ -203,6 +226,7 @@ def parser() -> argparse.ArgumentParser:
     s = add("reopen", reopen, "重开失败的任务")
     s.add_argument("--budget", type=dollars, help="新的预算总上限，美元，含已花掉的部分")
     s.add_argument("--contract", metavar="文件", help="新的契约")
+    add_tiers(s, "保持原值")
     return p
 
 

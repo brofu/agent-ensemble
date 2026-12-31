@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+VERSION = 2  # 表结构版本，记在 PRAGMA user_version
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,7 +26,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
     attempts_used INTEGER NOT NULL DEFAULT 0,                  -- 重开后归零
     timeout_s INTEGER NOT NULL CHECK (timeout_s > 0),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    lead_tier TEXT NOT NULL,
+    worker_tier TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,7 +37,9 @@ CREATE TABLE IF NOT EXISTS runs (
     reason TEXT,
     delivery TEXT,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    lead_model TEXT NOT NULL,    -- 开始时由档位解析出的型号
+    worker_model TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON runs(task_id) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS questions (
@@ -65,13 +71,34 @@ BEGIN SELECT RAISE(ABORT, 'runs are kept forever'); END;
 """
 
 
+class SchemaMismatch(Exception):
+    """已有的库与当前版本不符。不做迁移。"""
+
+
+def _check_version(path: Path) -> None:
+    """只读打开检查，保证被拒绝的库原样不动。"""
+    if not path.exists():
+        return
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        # 新建的空库版本也是 0，靠有没有 tasks 表区分
+        used = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'tasks'").fetchone()
+    finally:
+        db.close()
+    if used and version != VERSION:
+        raise SchemaMismatch(f"库 {path} 的版本是 {version}，当前程序需要版本 {VERSION}")
+
+
 class Store:
     def __init__(self, path: Path | str):
+        _check_version(Path(path))
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
-        self.db.executescript(SCHEMA)
+        # 建表和写版本号放在同一事务里，中途退出不会留下没有版本号的库
+        self.db.executescript(f"BEGIN IMMEDIATE;{SCHEMA}PRAGMA user_version = {VERSION};COMMIT;")
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:

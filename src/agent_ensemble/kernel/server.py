@@ -2,9 +2,6 @@
 
 import hmac
 import json
-import os
-import secrets
-from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -13,20 +10,6 @@ from .kernel import Conflict, Kernel, NotFound
 from .states import IllegalTransition
 
 KERNEL = web.AppKey("kernel", Kernel)
-
-
-def human_token(home: Path) -> str:
-    """人的访问凭证，首次使用时生成，仅本人可读。"""
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = home / "token"
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return path.read_text().strip()
-    token = secrets.token_urlsafe(32)
-    with os.fdopen(fd, "w") as f:
-        f.write(token)
-    return token
 
 
 def make_app(kernel: Kernel, token: str) -> web.Application:

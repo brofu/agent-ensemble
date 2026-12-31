@@ -113,9 +113,10 @@ def serve(_: argparse.Namespace) -> None:
     from aiohttp import web
 
     from .kernel.kernel import Kernel
-    from .kernel.server import human_token, make_app
+    from .kernel.server import make_app
+    from .tokens import load_or_create
 
-    token = human_token(home())
+    token = load_or_create(home() / "token")
     app = make_app(Kernel(home() / "kernel.db"), token)
     web.run_app(app, host=HOST, port=PORT, print=lambda _: print(f"内核已启动：http://{HOST}:{PORT}"))
 

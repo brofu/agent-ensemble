@@ -17,3 +17,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_ensemble"]
+
+[tool.pytest.ini_options]
+markers = ["docker: 需要可用的 Docker"]

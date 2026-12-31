@@ -84,17 +84,26 @@ class Kernel:
                 (project, State.PROPOSED, _dump(contracts.draft(goal)), profile, budget_micros,
                  max_attempts, timeout_s, lead_tier, worker_tier, _now()),
             ).lastrowid
-            self._event(db, task, Actor.HUMAN, "created", to_state=State.PROPOSED)
+            self._event(db, task, Actor.HUMAN, "created", {"goal": goal}, to_state=State.PROPOSED)
         return task
 
-    def set_contract(self, task_id: int, contract: dict[str, Any]) -> int:
-        """修改草稿，返回新版本号。批准后契约冻结，不能再改。"""
+    def set_contract(self, task_id: int, contract: dict[str, Any], *,
+                     drafted_from: int | None = None, model: str = "") -> int:
+        """修改草稿，返回新版本号。批准后契约冻结，不能再改。
+
+        模型起草时给出 drafted_from（起草所依据的版本）和型号：期间被改过就不覆盖。
+        """
         contracts.check_shape(contract)
         with self.store.write() as db:
             task = self._task(db, task_id)
+            if drafted_from is not None and (task["state"], task["contract_version"]) != (
+                    State.PROPOSED, drafted_from):
+                raise Conflict("起草期间契约被改过或任务状态变了，这次的结果没有保存。请查看后重新起草")
             if task["state"] != State.PROPOSED:
                 raise Conflict("契约已冻结。要修改，请等任务失败后重开时提供新契约")
-            return self._save_contract(db, task, contract)
+            if drafted_from is None:
+                return self._save_contract(db, task, contract)
+            return self._save_contract(db, task, contract, Actor.MODEL, model=model)
 
     def approvable(self, task_id: int, version: int) -> tuple[dict[str, Any], str]:
         """不改任何东西地检查能否批准，返回契约和模板名。试跑验收项之前用。"""
@@ -408,12 +417,13 @@ class Kernel:
         return self._task(db, run["task_id"]), run
 
     @staticmethod
-    def _save_contract(db: sqlite3.Connection, task: sqlite3.Row, contract: dict[str, Any]) -> int:
+    def _save_contract(db: sqlite3.Connection, task: sqlite3.Row, contract: dict[str, Any],
+                       actor: Actor = Actor.HUMAN, **extra: str) -> int:
         version = task["contract_version"] + 1
         db.execute("UPDATE tasks SET contract = ?, contract_version = ? WHERE id = ?",
                    (_dump(contract), version, task["id"]))
-        Kernel._event(db, task["id"], Actor.HUMAN, "contract",
-                      data={"version": version, "contract": contract})
+        Kernel._event(db, task["id"], actor, "contract",
+                      data={"version": version, "contract": contract, **extra})
         return version
 
     @staticmethod

@@ -7,6 +7,9 @@ import time
 import aiohttp
 import pytest
 
+from agent_ensemble.kernel.dispatcher import Config, Dispatcher
+from agent_ensemble.kernel.drafter import Drafter, DraftFailed
+from agent_ensemble.kernel.kernel import Kernel
 from agent_ensemble.kernel.proxy import Proxy, ServiceError
 from agent_ensemble.kernel.profiles import TIERS
 from fake_model import Wait
@@ -101,6 +104,34 @@ def test_enable_disable_and_spend(tmp_path, llm, usage):  # noqa: F811
 
             # 管理接口查询用哈希，key 本身不进 proxy 的日志
             assert c.proxy.key(1) not in docker("logs", llm.proxy)
+
+    asyncio.run(main())
+
+
+def test_draft_through_litellm(tmp_path, llm, usage):  # noqa: F811
+    """起草经真 LiteLLM：工具调用能传回来，花费记在任务的 key 上，用完停用，额度用完归类正确。"""
+    (tmp_path / "proxy-admin-key").write_text(llm.admin)
+    drafted = {"goal": "写 add", "acceptance": [{"id": "a", "kind": "human", "description": "可以"}],
+               "questions": ["整数就够吗？"]}
+    llm.upstream.steps = {"worker": [("contract", drafted)]}  # 假模型把不带 submit 的算作 worker
+
+    async def main():
+        kernel = Kernel(tmp_path / "kernel.db")
+        d = Dispatcher(kernel, Config(tmp_path, proxy_url=llm.url))
+        async with aiohttp.ClientSession() as session:
+            d.session = d.proxy.session = session
+            task = kernel.create_project("写 add", 100_000)  # 一次请求 $0.204，第二次就超了
+            assert await Drafter(d).draft(task, 1, "") == ["整数就够吗？"]
+            assert kernel.task(task)["contract"]["acceptance"] == drafted["acceptance"]
+            info = llm.key_info(d.proxy._hash(task))
+            assert info["blocked"] and info["models"] == [OPUS]
+            async with asyncio.timeout(40):
+                while await d.proxy.spent({"id": task}) != 204_000:
+                    await asyncio.sleep(0.5)
+            with pytest.raises(DraftFailed, match="额度已用完"):
+                await Drafter(d).draft(task, 2, "再改")
+            assert llm.key_info(d.proxy._hash(task))["blocked"]
+        kernel.store.close()
 
     asyncio.run(main())
 

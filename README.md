@@ -40,8 +40,8 @@ uv run ens up                       # 启动；首次要构建和下载镜像，
 
 ```bash
 uv run ens new "写一个 add 函数" --budget 5   # 可加 --lead / --worker 选模型档位
-uv run ens contract T1 > contract.json        # 写契约：补上 acceptance（格式见下），再：
-uv run ens contract T1 --set contract.json
+uv run ens draft T1                           # 模型起草契约，花费计入任务
+uv run ens draft T1 "意见"                    # 按意见修改；也可以用 ens contract T1 [--set 文件] 手改
 uv run ens approve T1                         # 批准
 uv run ens status T1                          # 查看状态、花费和验收结果
 uv run ens accept T1                          # 验收人工项：通过，或 ens reject T1 "意见"

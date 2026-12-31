@@ -1,0 +1,301 @@
+"""内核操作。每个公开方法是一次事务：检查前置条件、改变状态、记录事件。"""
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import contract as contracts
+from .states import RETRYABLE, Actor, Reason, State, check
+from .store import Store
+
+PROFILES = ("coding", "research")
+
+
+class NotFound(LookupError):
+    pass
+
+
+class Conflict(Exception):
+    """请求与当前记录不符，例如契约已被修改或 Run 已结束。"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _positive(name: str, value: Any) -> None:
+    if type(value) is not int or not 0 < value < 2**53:
+        raise ValueError(f"{name} 必须是正整数")
+
+
+def _nonempty(name: str, value: Any) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} 不能为空")
+
+
+class Kernel:
+    def __init__(self, path: Path | str):
+        self.store = Store(path)
+
+    # ---- 人的操作 ----
+
+    def create_project(
+        self,
+        goal: str,
+        budget_micros: int,
+        profile: str = "coding",
+        max_attempts: int = 3,
+        timeout_s: int = 3600,
+    ) -> int:
+        """新建 project 及其根任务，返回根任务编号。"""
+        _nonempty("目标", goal)
+        _positive("预算", budget_micros)
+        _positive("尝试次数", max_attempts)
+        _positive("时长上限", timeout_s)
+        if profile not in PROFILES:
+            raise ValueError(f"模板必须是以下之一：{'、'.join(PROFILES)}")
+        with self.store.write() as db:
+            name = goal.strip().splitlines()[0][:80]
+            project = db.execute(
+                "INSERT INTO projects(name, created_at) VALUES (?, ?)", (name, _now())
+            ).lastrowid
+            task = db.execute(
+                "INSERT INTO tasks(project_id, state, contract, profile, budget_micros,"
+                " max_attempts, timeout_s, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (project, State.PROPOSED, _dump(contracts.draft(goal)), profile, budget_micros,
+                 max_attempts, timeout_s, _now()),
+            ).lastrowid
+            self._event(db, task, Actor.HUMAN, "created", to_state=State.PROPOSED)
+        return task
+
+    def set_contract(self, task_id: int, contract: dict[str, Any]) -> int:
+        """修改草稿，返回新版本号。批准后契约冻结，不能再改。"""
+        contracts.check_shape(contract)
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if task["state"] != State.PROPOSED:
+                raise Conflict("契约已冻结。要修改，请等任务失败后重开时提供新契约")
+            return self._save_contract(db, task, contract)
+
+    def approve(self, task_id: int, version: int) -> None:
+        """批准指定版本的契约。版本不符说明人看到的不是最新内容。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if task["contract_version"] != version:
+                raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
+            contracts.check_complete(json.loads(task["contract"]))
+            self._move(db, task, State.READY, Actor.HUMAN, {"contract_version": version},
+                       require=State.PROPOSED)
+
+    def answer(self, task_id: int, text: str) -> None:
+        _nonempty("答复", text)
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            self._move(db, task, State.READY, Actor.HUMAN, {"answer": text},
+                       require=State.WAITING, run_id=self._open_run(db, task_id)["id"]
+                       if task["state"] == State.WAITING else None)
+            db.execute(
+                "UPDATE questions SET answer = ? WHERE task_id = ? AND answer IS NULL",
+                (text, task_id),
+            )
+
+    def cancel(self, task_id: int) -> None:
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            self._move(db, task, State.CANCELLED, Actor.HUMAN)
+            if run := self._open_run(db, task_id):
+                self._end_run(db, run["id"], "cancelled")
+
+    def reopen(
+        self,
+        task_id: int,
+        budget_micros: int | None = None,
+        contract: dict[str, Any] | None = None,
+    ) -> None:
+        """重开失败的任务，可同时提高预算、修改契约。尝试次数重新计算。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if budget_micros is not None:
+                _positive("预算", budget_micros)
+            elif task["reason"] == Reason.BUDGET_EXHAUSTED:
+                raise ValueError("任务因额度用完而失败，重开时必须提供新的预算上限")
+            if budget_micros is not None and budget_micros < task["budget_micros"]:
+                raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
+            if contract is not None:
+                contracts.check_complete(contract)
+            self._move(db, task, State.READY, Actor.HUMAN, {"budget_micros": budget_micros},
+                       require=State.FAILED)
+            if contract is not None:
+                self._save_contract(db, task, contract)
+            db.execute(
+                "UPDATE tasks SET attempts_used = 0, budget_micros = ? WHERE id = ?",
+                (budget_micros or task["budget_micros"], task_id),
+            )
+
+    # ---- 调度器 ----
+
+    def start_run(self, task_id: int) -> int:
+        """开始执行，返回 Run 编号。答复提问后沿用原来的 Run，其余情况新开。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            run = self._open_run(db, task_id) if task["state"] == State.READY else None
+            if run:
+                self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run["id"])
+                return run["id"]
+            check(State(task["state"]), State.RUNNING, Actor.SCHEDULER)
+            run_id = db.execute(
+                "INSERT INTO runs(task_id, started_at) VALUES (?, ?)", (task_id, _now())
+            ).lastrowid
+            db.execute("UPDATE tasks SET attempts_used = attempts_used + 1 WHERE id = ?", (task_id,))
+            self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run_id)
+            return run_id
+
+    def fail_run(self, run_id: int, reason: Reason, detail: str = "") -> State:
+        """Run 没有做成。可重试且还有次数就回到就绪，否则任务失败。"""
+        with self.store.write() as db:
+            task, _ = self._active(db, run_id)
+            self._end_run(db, run_id, "failed", reason)
+            return self._retry_or_fail(db, task, reason, Actor.SCHEDULER, run_id, {"detail": detail})
+
+    # ---- 执行者的请求 ----
+
+    def submit(self, run_id: int, delivery: dict[str, Any]) -> None:
+        """申请验收。只会进入待验收，不能宣布完成。"""
+        if not isinstance(delivery, dict):
+            raise ValueError("交付包必须是一个对象")
+        with self.store.write() as db:
+            task, _ = self._active(db, run_id)
+            self._move(db, task, State.ACCEPTING, Actor.RUN, run_id=run_id)
+            self._end_run(db, run_id, "submitted", delivery=delivery)
+
+    def ask(self, run_id: int, question: str) -> None:
+        """提问并等待。Run 保持未结束。"""
+        _nonempty("问题", question)
+        with self.store.write() as db:
+            task, _ = self._active(db, run_id)
+            db.execute(
+                "INSERT INTO questions(task_id, run_id, question) VALUES (?, ?, ?)",
+                (task["id"], run_id, question),
+            )
+            self._move(db, task, State.WAITING, Actor.RUN, {"question": question}, run_id=run_id)
+
+    # ---- 验收程序 ----
+
+    def record_acceptance(self, task_id: int, results: dict[str, bool], evidence: Any = None) -> State:
+        """记录验收结果。必须逐项覆盖契约中的每个验收项，由内核判定是否通过。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if task["state"] != State.ACCEPTING:
+                raise Conflict("任务不在待验收状态")
+            expected = {i["id"] for i in json.loads(task["contract"])["acceptance"]}
+            if set(results) != expected or not all(type(v) is bool for v in results.values()):
+                raise ValueError("验收结果必须与契约的验收项一一对应")
+            run_id = db.execute(
+                "SELECT max(id) FROM runs WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            data = {"results": results, "evidence": evidence}
+            if all(results.values()):
+                self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
+                return State.DONE
+            return self._retry_or_fail(
+                db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
+
+    # ---- 查询 ----
+
+    def tasks(self) -> list[dict[str, Any]]:
+        rows = self.store.db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        return [self._view(r) for r in rows]
+
+    def task(self, task_id: int) -> dict[str, Any]:
+        db = self.store.db
+        view = self._view(self._task(db, task_id))
+
+        def rows(table: str) -> list[dict[str, Any]]:
+            found = db.execute(f"SELECT * FROM {table} WHERE task_id = ? ORDER BY id", (task_id,))
+            return [dict(r) for r in found]
+
+        view["runs"] = rows("runs")
+        view["questions"] = rows("questions")
+        view["events"] = [{**e, "data": json.loads(e["data"])} for e in rows("events")]
+        for run in view["runs"]:
+            run["delivery"] = json.loads(run["delivery"]) if run["delivery"] else None
+        return view
+
+    # ---- 内部 ----
+
+    @staticmethod
+    def _view(row: sqlite3.Row) -> dict[str, Any]:
+        return {**dict(row), "contract": json.loads(row["contract"])}
+
+    @staticmethod
+    def _task(db: sqlite3.Connection, task_id: int) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"没有任务 {task_id}")
+        return row
+
+    @staticmethod
+    def _open_run(db: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:
+        return db.execute(
+            "SELECT * FROM runs WHERE task_id = ? AND ended_at IS NULL", (task_id,)
+        ).fetchone()
+
+    def _active(self, db: sqlite3.Connection, run_id: int) -> tuple[sqlite3.Row, sqlite3.Row]:
+        """已结束的 Run 不能再提任何请求，防止没退出干净的旧执行者干扰新 Run。"""
+        run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if run is None:
+            raise NotFound(f"没有 Run {run_id}")
+        if run["ended_at"] is not None:
+            raise Conflict(f"Run {run_id} 已结束")
+        return self._task(db, run["task_id"]), run
+
+    @staticmethod
+    def _save_contract(db: sqlite3.Connection, task: sqlite3.Row, contract: dict[str, Any]) -> int:
+        version = task["contract_version"] + 1
+        db.execute("UPDATE tasks SET contract = ?, contract_version = ? WHERE id = ?",
+                   (_dump(contract), version, task["id"]))
+        Kernel._event(db, task["id"], Actor.HUMAN, "contract",
+                      data={"version": version, "contract": contract})
+        return version
+
+    @staticmethod
+    def _end_run(db: sqlite3.Connection, run_id: int, outcome: str, reason: Reason | None = None,
+                 delivery: dict[str, Any] | None = None) -> None:
+        db.execute(
+            "UPDATE runs SET outcome = ?, reason = ?, delivery = ?, ended_at = ? WHERE id = ?",
+            (outcome, reason, None if delivery is None else _dump(delivery), _now(), run_id))
+
+    def _retry_or_fail(self, db: sqlite3.Connection, task: sqlite3.Row, reason: Reason,
+                       actor: Actor, run_id: int, data: dict[str, Any]) -> State:
+        retry = reason in RETRYABLE and task["attempts_used"] < task["max_attempts"]
+        target = State.READY if retry else State.FAILED
+        self._move(db, task, target, actor, {"reason": reason, **data}, run_id=run_id,
+                   reason=None if retry else reason)
+        return target
+
+    def _move(self, db: sqlite3.Connection, task: sqlite3.Row, target: State, actor: Actor,
+              data: dict[str, Any] | None = None, *, require: State | None = None,
+              run_id: int | None = None, reason: Reason | None = None) -> None:
+        """唯一改变任务状态的地方。"""
+        current = State(task["state"])
+        if require is not None and current is not require:
+            raise Conflict(f"任务当前是 {current}，此操作要求 {require}")
+        check(current, target, actor)
+        db.execute("UPDATE tasks SET state = ?, reason = ? WHERE id = ?",
+                   (target, reason, task["id"]))
+        self._event(db, task["id"], actor, "state", data, run_id, current, target)
+
+    @staticmethod
+    def _event(db: sqlite3.Connection, task_id: int, actor: Actor, kind: str,
+               data: dict[str, Any] | None = None, run_id: int | None = None,
+               from_state: State | None = None, to_state: State | None = None) -> None:
+        db.execute(
+            "INSERT INTO events(task_id, run_id, at, actor, kind, from_state, to_state, data)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, run_id, _now(), actor, kind, from_state, to_state, _dump(data or {})))

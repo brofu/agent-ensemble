@@ -13,3 +13,33 @@
 - Anthropic，[December 2026 Alignment Risk Update](https://www.anthropic.com/dec-2026-alignment-risk-update)
 
 本仓库是基于公开资料的个人整理，与 METR 和 Anthropic 无关。
+
+## V0 开发进度
+
+- [x] 1. 内核骨架：任务、状态机、记录、命令行
+- [ ] 2. 沙箱服务：统一接口、Docker 实现、出口代理
+- [ ] 3. Harness：Claude Agent SDK 和自己的工具
+- [ ] 4. 预算和验收
+- [ ] 5. 全程联调
+
+目前任务批准后会停在“就绪”，因为负责执行的部分还没写。
+
+## 试用
+
+```bash
+uv sync
+uv run ens serve                              # 终端一：启动内核
+uv run ens new "导出 CSV" --budget 5          # 终端二
+uv run ens contract T1 > contract.json        # 补上 acceptance 后：
+uv run ens contract T1 --set contract.json
+uv run ens approve T1
+uv run ens status T1
+uv run pytest                                 # 运行测试
+```
+
+验收项的格式：
+
+```json
+{"id": "tests", "kind": "program", "description": "测试通过", "command": "pytest"}
+{"id": "readable", "kind": "human", "description": "代码易读"}
+```

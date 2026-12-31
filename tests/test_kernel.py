@@ -1,0 +1,197 @@
+import itertools
+import json
+import sqlite3
+
+import pytest
+
+from agent_ensemble.kernel.contract import InvalidContract
+from agent_ensemble.kernel.kernel import Conflict, Kernel
+from agent_ensemble.kernel.states import TRANSITIONS, Actor, IllegalTransition, Reason, State, check
+
+CONTRACT = {
+    "goal": "导出 CSV",
+    "acceptance": [
+        {"id": "tests", "kind": "program", "description": "测试通过", "command": "pytest"},
+        {"id": "readable", "kind": "human", "description": "易读"},
+    ],
+}
+PASS = {"tests": True, "readable": True}
+
+
+@pytest.fixture
+def k(tmp_path):
+    kernel = Kernel(tmp_path / "k.db")
+    yield kernel
+    kernel.store.close()
+
+
+@pytest.fixture
+def ready(k):
+    task = k.create_project("导出 CSV", 5_000_000, max_attempts=2)
+    k.approve(task, k.set_contract(task, CONTRACT))
+    return task
+
+
+def state(k, task):
+    return k.task(task)["state"]
+
+
+def test_only_listed_transitions_and_actors_are_allowed():
+    for a, b, actor in itertools.product(State, State, Actor):
+        if TRANSITIONS.get((a, b)) is actor:
+            check(a, b, actor)
+        else:
+            with pytest.raises(IllegalTransition):
+                check(a, b, actor)
+
+
+def test_only_verifier_can_finish_and_finished_is_final():
+    assert [k for k in TRANSITIONS if k[1] is State.DONE] == [(State.ACCEPTING, State.DONE)]
+    assert TRANSITIONS[State.ACCEPTING, State.DONE] is Actor.VERIFIER
+    assert not [k for k in TRANSITIONS if k[0] in (State.DONE, State.CANCELLED)]
+
+
+def test_happy_path(k, ready):
+    run = k.start_run(ready)
+    k.submit(run, {"summary": "做完了"})
+    assert state(k, ready) == State.ACCEPTING  # 说做完了不等于完成
+    assert k.record_acceptance(ready, PASS) is State.DONE
+    moves = [(e["from_state"], e["to_state"]) for e in k.task(ready)["events"] if e["kind"] == "state"]
+    assert moves == [("proposed", "ready"), ("ready", "running"), ("running", "accepting"),
+                     ("accepting", "done")]
+
+
+def test_approval_needs_acceptance_items_and_the_version_seen(k):
+    task = k.create_project("x", 1)
+    with pytest.raises(InvalidContract):
+        k.approve(task, 1)
+    k.set_contract(task, CONTRACT)
+    with pytest.raises(Conflict):
+        k.approve(task, 1)
+    assert state(k, task) == State.PROPOSED
+
+
+def test_contract_is_frozen_after_approval(k, ready):
+    with pytest.raises(Conflict):
+        k.set_contract(ready, CONTRACT)
+
+
+@pytest.mark.parametrize("bad", [
+    [], {"goal": " "}, {"goal": "x", "extra": 1}, {"goal": "x", "constraints": "x"},
+    {"goal": "x", "acceptance": [{"id": "a", "kind": "program", "description": "没有命令"}]},
+    {"goal": "x", "acceptance": [{"id": "a", "kind": "model", "description": "d"}]},
+    {"goal": "x", "acceptance": [{"id": "a", "kind": "human", "description": "d"}] * 2},
+])
+def test_malformed_contracts_are_rejected(k, bad):
+    task = k.create_project("x", 1)
+    with pytest.raises(InvalidContract):
+        k.set_contract(task, bad)
+
+
+@pytest.mark.parametrize("results", [
+    {}, {"tests": True}, {**PASS, "other": True}, {"tests": 1, "readable": True}])
+def test_acceptance_must_cover_every_item(k, ready, results):
+    k.submit(k.start_run(ready), {})
+    with pytest.raises(ValueError):
+        k.record_acceptance(ready, results)
+    assert state(k, ready) == State.ACCEPTING
+
+
+def test_failed_acceptance_retries_then_fails(k, ready):
+    bad = {**PASS, "tests": False}
+    k.submit(k.start_run(ready), {})
+    assert k.record_acceptance(ready, bad) is State.READY
+    k.submit(k.start_run(ready), {})
+    assert k.record_acceptance(ready, bad) is State.FAILED
+    assert k.task(ready)["reason"] == Reason.ACCEPTANCE_FAILED
+
+
+def test_crash_retries_but_budget_exhaustion_does_not(k, ready):
+    assert k.fail_run(k.start_run(ready), Reason.CRASHED) is State.READY
+    assert k.fail_run(k.start_run(ready), Reason.BUDGET_EXHAUSTED) is State.FAILED
+    with pytest.raises(ValueError):
+        k.reopen(ready)
+    with pytest.raises(ValueError):
+        k.reopen(ready, budget_micros=1)
+    k.reopen(ready, budget_micros=8_000_000)
+    t = k.task(ready)
+    assert (t["state"], t["reason"], t["attempts_used"], t["budget_micros"]) == ("ready", None, 0, 8_000_000)
+
+
+def test_stale_run_cannot_touch_the_new_run(k, ready):
+    old = k.start_run(ready)
+    k.fail_run(old, Reason.CRASHED)
+    k.start_run(ready)
+    for request in (lambda: k.submit(old, {}), lambda: k.ask(old, "?"),
+                    lambda: k.fail_run(old, Reason.CRASHED)):
+        with pytest.raises(Conflict):
+            request()
+    assert state(k, ready) == State.RUNNING
+
+
+def test_answer_resumes_the_same_run_without_using_an_attempt(k, ready):
+    run = k.start_run(ready)
+    k.ask(run, "用逗号还是分号？")
+    assert state(k, ready) == State.WAITING
+    k.answer(ready, "逗号")
+    assert k.start_run(ready) == run
+    t = k.task(ready)
+    assert t["attempts_used"] == 1
+    assert t["questions"][0]["answer"] == "逗号"
+
+
+def test_human_actions_are_not_interchangeable(k):
+    """提议、等待、失败都能回到就绪，但各自只能用对应的操作，不能绕过批准。"""
+    task = k.create_project("x", 1)
+    for bypass in (lambda: k.answer(task, "好"), lambda: k.reopen(task)):
+        with pytest.raises(Conflict):
+            bypass()
+    assert state(k, task) == State.PROPOSED
+
+
+def test_approve_cannot_replace_answer_or_reopen(k, ready):
+    version = k.task(ready)["contract_version"]
+    k.ask(k.start_run(ready), "?")
+    with pytest.raises(Conflict):
+        k.approve(ready, version)
+    k.answer(ready, "好")
+    k.fail_run(k.start_run(ready), Reason.MODEL_REFUSED)
+    with pytest.raises(Conflict):
+        k.approve(ready, version)
+
+
+def test_cancel_ends_the_open_run(k, ready):
+    run = k.start_run(ready)
+    k.cancel(ready)
+    assert k.task(ready)["runs"][0]["outcome"] == "cancelled"
+    with pytest.raises(Conflict):
+        k.submit(run, {})
+
+
+def test_rejected_operation_leaves_no_trace(k, ready):
+    before = k.task(ready)
+    with pytest.raises(IllegalTransition):
+        k.start_run(k.create_project("x", 1))
+    k.start_run(ready)
+    with pytest.raises(IllegalTransition):
+        k.start_run(ready)
+    after = k.task(ready)
+    assert len(after["runs"]) == 1 and after["attempts_used"] == 1
+    assert len(after["events"]) == len(before["events"]) + 1
+
+
+def test_history_cannot_be_rewritten(k, ready):
+    k.fail_run(k.start_run(ready), Reason.CRASHED)
+    for sql in ("UPDATE events SET actor = 'x'", "DELETE FROM events",
+                "UPDATE runs SET outcome = 'submitted'", "DELETE FROM runs"):
+        with pytest.raises(sqlite3.IntegrityError):
+            k.store.db.execute(sql)
+
+
+def test_records_survive_restart(tmp_path, k, ready):
+    run = k.start_run(ready)
+    k.store.close()
+    k.store = Kernel(tmp_path / "k.db").store
+    assert state(k, ready) == State.RUNNING
+    k.submit(run, {"summary": "好"})
+    assert json.dumps(k.task(ready), ensure_ascii=False)

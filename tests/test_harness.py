@@ -138,6 +138,7 @@ class World:
                 "kernel": {"url": self.url("kernel"), "token": self.kernel.token},
                 "sandbox": {"url": self.url("sandbox"), "id": sandbox_id, "token": self.tokens["sandbox"]},
                 "memory": {"url": self.url("memory"), "token": self.tokens["memory"]},
+                "history": [],
                 **self.packet_changes}
 
     async def start(self, packet=None, args=("--max-retries", "1")):
@@ -231,6 +232,16 @@ def test_write_run_submit(tmp_path):
     assert len(w.model.requests) == 3
     assert "mcp__kernel__submit" in [b["name"] for b in tool_uses(w.log)]
     assert "已提交" in json.dumps(w.log, ensure_ascii=False), [e["entry"].get("type") for e in w.log]
+
+
+def test_history_in_system_prompt(tmp_path):
+    with_history, without = World(tmp_path, "with", lead=[SUBMIT]), World(tmp_path, "without", lead=[SUBMIT])
+    with_history.packet_changes = {"history": ["问：用哪个？答：第一个", "上次验收失败：{缺少测试}"]}
+    go(with_history, without)
+    systems = [json.dumps(w.model.requests[0]["body"]["system"], ensure_ascii=False)
+               for w in (with_history, without)]
+    assert all(t in systems[0] for t in ("这些是记录", "针对性改正", "答：第一个", "{缺少测试}")), systems[0]
+    assert "这些是记录" not in systems[1]
 
 
 def test_ask_answer_submit_and_reminders(tmp_path):
@@ -449,7 +460,8 @@ def test_bad_packet(tmp_path):
             good = w.packet()
             for bad in ({**good, "extra": 1}, {k: v for k, v in good.items() if k != "profile"},
                         {**good, "model": {"url": good["model"]["url"], "key": 5}},
-                        {**good, "max_output_tokens": True}, [good]):
+                        {**good, "max_output_tokens": True}, {**good, "history": "x"},
+                        {**good, "history": [1]}, {k: v for k, v in good.items() if k != "history"}, [good]):
                 await w.finish(await w.start(bad))
                 assert w.code == 2 and w.err.startswith("运行包有误"), w.err
             assert not w.model.requests and not w.kernel.calls

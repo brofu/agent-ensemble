@@ -25,7 +25,8 @@ from ..http_util import json_body as _json
 from ..http_util import parse_grant
 from ..http_util import read as _read
 from ..http_util import unauthorized as _unauthorized
-from .provider import (Isolation, PlatformError, ResourceExceeded, Resources, SandboxError,
+from .harness import Conflict, DockerHarness
+from .provider import (RUN_ID, Isolation, PlatformError, ResourceExceeded, Resources, SandboxError,
                        SandboxNotFound, SandboxProvider, SandboxSpec, Unsupported, workspace_path)
 
 log = logging.getLogger(__name__)
@@ -34,8 +35,9 @@ MAX_FILES = 200 * 1024 * 1024
 MAX_EXEC_TIMEOUT = 600
 MAX_INFLIGHT = 16  # 每个沙箱同时处理的 Run 请求数
 MAX_SKIPPED_HEADER = 4000
+MAX_HARNESS_BODY = 4 * 1024 * 1024
 CLEAN_INTERVAL = 30
-ERRORS = ((SandboxNotFound, 404, "sandbox_not_found"), (Unsupported, 422, "unsupported"),
+ERRORS = ((Conflict, 409, "conflict"), (SandboxNotFound, 404, "sandbox_not_found"), (Unsupported, 422, "unsupported"),
           (ResourceExceeded, 413, "resource_exceeded"), (PlatformError, 502, "platform_error"),
           (SandboxError, 409, "sandbox_error"))
 
@@ -61,8 +63,10 @@ def _skipped_header(skipped: list[str]) -> str:
 
 
 class Service:
-    def __init__(self, provider: SandboxProvider, admin_token: str, log_path: Path) -> None:
+    def __init__(self, provider: SandboxProvider, admin_token: str, log_path: Path,
+                 harness: DockerHarness | None = None) -> None:
         self.provider = provider
+        self.harness = harness
         self.admin = hashlib.sha256(admin_token.encode()).digest()
         self.log_path = log_path
         self.grants: dict[str, Grant] = {}
@@ -191,6 +195,33 @@ class Service:
         self.revoke(request.match_info["id"])
         return web.json_response({})
 
+    async def create_harness(self, request: web.Request) -> web.Response:
+        try:
+            body = json.loads(await _read(request, MAX_HARNESS_BODY))
+        except (ValueError, RecursionError):
+            raise ValueError("请求内容不是合法的 JSON") from None  # 不带内容，里面有凭证
+        if not isinstance(body, dict) or set(body) != {"run_id", "packet", "max_lifetime_s"}:
+            raise ValueError("需要字段 ['max_lifetime_s', 'packet', 'run_id']")
+        run_id, packet, lifetime = body["run_id"], body["packet"], body["max_lifetime_s"]
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            raise ValueError("run_id 不合法")
+        if not isinstance(packet, dict):
+            raise ValueError("packet 必须是对象")
+        if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or not 0 < lifetime <= 31536000:
+            raise ValueError("max_lifetime_s 必须大于 0 且不超过一年")
+        data = json.dumps(packet, ensure_ascii=False).encode()
+        return web.json_response({"id": await self.harness.create(run_id, data, lifetime)})
+
+    async def list_harnesses(self, request: web.Request) -> web.Response:
+        return web.json_response([
+            {"id": i.id, "run_id": i.run_id, "status": i.status, "exit_code": i.exit_code,
+             "error": await self.harness.error(i.id) if i.status == "exited" else ""}
+            for i in await self.harness.list()])
+
+    async def delete_harness(self, request: web.Request) -> web.Response:
+        await self.harness.destroy(request.match_info["id"])
+        return web.json_response({})
+
     # ---- Run 接口 ----
 
     async def exec(self, request: web.Request, id: str, grant: Grant) -> web.Response:
@@ -263,7 +294,17 @@ class Service:
 
     # ---- 清理 ----
 
+    async def clean_harnesses(self) -> None:
+        try:
+            for info in await self.harness.list():
+                if info.expires_at <= time.time():
+                    await self.harness.destroy(info.id)
+        except Exception:
+            log.exception("清理到期 harness 失败")
+
     async def clean(self) -> None:
+        if self.harness:
+            await self.clean_harnesses()
         try:
             expired = [i.id for i in await self.provider.list() if i.expires_at <= time.time()]
         except Exception:
@@ -276,6 +317,13 @@ class Service:
                 log.exception("销毁到期沙箱 %s 失败", id)
 
     async def background(self, app: web.Application):
+        if self.harness:
+            # 出错只记日志：沙箱接口照常可用，创建 harness 时会再检查网络
+            for step in (self.harness.purge, self.harness.ensure_network):
+                try:
+                    await step()
+                except Exception:
+                    log.exception("准备 harness 环境失败")
         await self.clean()
 
         async def loop() -> None:
@@ -312,8 +360,10 @@ async def errors(request: web.Request, handler: Any) -> web.StreamResponse:
 SERVICE = web.AppKey("service", Service)
 
 
-def make_app(provider: SandboxProvider, admin_token: str, log_path: Path) -> web.Application:
-    s = Service(provider, admin_token, log_path)
+def make_app(provider: SandboxProvider, admin_token: str, log_path: Path,
+             harness: DockerHarness | None = None) -> web.Application:
+    """harness 为 None 时不提供 harness 接口。"""
+    s = Service(provider, admin_token, log_path, harness)
     app = web.Application(middlewares=[errors])
     app[SERVICE] = s
     one = "/v1/sandboxes/{id}"
@@ -329,5 +379,11 @@ def make_app(provider: SandboxProvider, admin_token: str, log_path: Path) -> web
         web.put(one + "/files", s.run_only(s.put_files)),
         web.get(one + "/files", s.run_only(s.get_files)),
     ])
+    if harness:
+        app.add_routes([
+            web.post("/v1/harnesses", s.admin_only(s.create_harness)),
+            web.get("/v1/harnesses", s.admin_only(s.list_harnesses)),
+            web.delete("/v1/harnesses/{id}", s.admin_only(s.delete_harness)),
+        ])
     app.cleanup_ctx.append(s.background)
     return app

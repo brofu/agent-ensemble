@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from agent_ensemble.sandbox import server
 from agent_ensemble.sandbox.docker import DockerProvider
+from agent_ensemble.sandbox.harness import Conflict, HarnessInfo
 from agent_ensemble.sandbox.provider import (Archive, ExecResult, PlatformError, ResourceExceeded,
                                              SandboxError, SandboxInfo, SandboxNotFound, Unsupported)
 
@@ -119,6 +120,82 @@ async def rejected(requests) -> set:
         r = await request
         seen.add((r.status, await r.text()))
     return seen
+
+
+class FakeHarness:
+    def __init__(self):
+        self.items: dict[str, HarnessInfo] = {}
+        self.packets = []
+
+    async def purge(self):
+        self.items.clear()
+
+    async def ensure_network(self):
+        pass
+
+    async def create(self, run_id, packet, lifetime):
+        if any(i.run_id == run_id and i.status == "running" for i in self.items.values()):
+            raise Conflict("该 run_id 已有存活的 harness")
+        self.packets.append(packet)
+        id = f"h{len(self.packets)}"
+        self.items[id] = HarnessInfo(id, run_id, "running", None, time.time() + lifetime)
+        return id
+
+    async def list(self):
+        return list(self.items.values())
+
+    async def error(self, id):
+        return "出错了"
+
+    async def destroy(self, id):
+        self.items.pop(id, None)
+
+
+def test_harness_api(tmp_path):
+    async def main():
+        fake, harness = Fake(), FakeHarness()
+        app = server.make_app(fake, ADMIN, tmp_path / "commands.jsonl", harness)
+        async with TestClient(TestServer(app)) as client:
+            url, good = "/v1/harnesses", {"run_id": "r1", "packet": {"k": "值"}, "max_lifetime_s": 60}
+            fake.add("a")
+            token = await grant(client, "a")
+            for bad in (token, "", ADMIN + "x"):
+                got = await rejected((client.post(url, headers=auth(bad), json=good),
+                                      client.get(url, headers=auth(bad)),
+                                      client.delete(url + "/h1", headers=auth(bad))))
+                assert len(got) == 1 and next(iter(got))[0] == 401
+            assert not harness.packets
+
+            async def call(method, path="", **kw):
+                r = await client.request(method, url + path, headers=auth(ADMIN), **kw)
+                return r.status, await r.json()
+
+            for body in ({**good, "image": "x"}, {"run_id": "r1", "packet": {}}, {**good, "run_id": "-x"},
+                         {**good, "run_id": 1}, {**good, "packet": "secret"}, {**good, "max_lifetime_s": 0},
+                         {**good, "max_lifetime_s": True}, [good]):
+                status, reply = await call("POST", json=body)
+                assert (status, reply["kind"]) == (400, "bad_request"), (body, reply)
+                assert "secret" not in reply["error"]
+            status, reply = await call("POST", data=b"{")
+            assert status == 400 and not harness.packets
+            status, reply = await call("POST", json={**good, "packet": {"x": "a" * (4 << 20)}})
+            assert (status, reply["kind"]) == (413, "resource_exceeded")
+            big = {**good, "packet": {"x": "a" * (3 << 20)}}  # 超过一般接口的 1 MiB
+            assert await call("POST", json=big) == (200, {"id": "h1"})
+            status, reply = await call("POST", json=good)
+            assert (status, reply["kind"]) == (409, "conflict") and reply["error"]
+            assert await call("GET") == (200, [{"id": "h1", "run_id": "r1", "status": "running",
+                                                "exit_code": None, "error": ""}])
+            harness.items["h1"] = HarnessInfo("h1", "r1", "exited", 3, time.time() + 60)
+            assert (await call("GET"))[1][0] == {"id": "h1", "run_id": "r1", "status": "exited",
+                                                 "exit_code": 3, "error": "出错了"}
+            # 到期的由定时清理删掉
+            harness.items["h1"] = HarnessInfo("h1", "r1", "exited", 0, time.time() - 1)
+            await client.server.app[server.SERVICE].clean()
+            assert not harness.items
+            assert await call("DELETE", "/h1") == (200, {}) == await call("DELETE", "/h1")
+
+    asyncio.run(main())
 
 
 def test_credentials_are_not_interchangeable(tmp_path):

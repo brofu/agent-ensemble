@@ -1,0 +1,20 @@
+#!/bin/sh
+# 构建镜像。用法：images/build.sh [--ca 额外CA文件] [--proxy 代理地址] [harness|coding ...]
+set -eu
+ca= proxy= names=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ca) ca=$2; shift 2 ;;
+    --proxy) proxy=$2; shift 2 ;;
+    harness|coding) names="$names $1"; shift ;;
+    *) echo "用法：$0 [--ca 文件] [--proxy 地址] [harness|coding ...]" >&2; exit 2 ;;
+  esac
+done
+cd "$(dirname "$0")/.."
+set --
+[ -z "$ca" ] || set -- "$@" --secret "id=ca,src=$ca"
+# 代理可能只监听本机，所以构建时用宿主机网络；代理变量是预定义构建参数，不会留在镜像里
+[ -z "$proxy" ] || set -- "$@" --network host --build-arg "HTTPS_PROXY=$proxy" --build-arg "HTTP_PROXY=$proxy"
+for name in ${names:-harness coding}; do
+  DOCKER_BUILDKIT=1 docker build "$@" -f "images/$name/Dockerfile" -t "ens-$name:dev" .
+done

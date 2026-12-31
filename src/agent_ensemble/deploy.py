@@ -24,7 +24,7 @@ from .tokens import load_or_create
 PROJECT = "agent-ensemble"
 SOCKET = "/var/run/docker.sock"
 MIN_ENGINE = 28  # 更早的引擎不支持沙箱网络的 isolated 网关：27 报错，26 及以前悄悄忽略
-IMAGES = ("harness", "coding", "services")
+IMAGES = ("harness", "coding", "web", "services")
 OAUTH = "CLAUDE_CODE_OAUTH_TOKEN"
 MODES = {"real": ("真实", "uv run ens up"), "mock": ("mock", "uv run ens up --mock"),
          "subscription": ("订阅", "uv run ens up --subscription")}
@@ -175,7 +175,7 @@ def source_hash(name: str) -> str:
     """镜像的构建输入变了就要重建。"""
     root = repository()
     files = [root / "images" / name / "Dockerfile"]
-    if name != "coding":
+    if name not in ("coding", "web"):
         files += [root / "pyproject.toml", root / "uv.lock", *sorted((root / "src").rglob("*.py"))]
     digest = hashlib.sha256()
     for path in files:

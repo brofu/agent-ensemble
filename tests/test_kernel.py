@@ -6,7 +6,7 @@ import pytest
 
 from agent_ensemble.kernel.contract import InvalidContract
 from agent_ensemble.kernel.kernel import Conflict, Kernel
-from agent_ensemble.kernel.profiles import TIERS
+from agent_ensemble.kernel.profiles import PROFILES, TIERS
 from agent_ensemble.kernel.states import TRANSITIONS, Actor, IllegalTransition, Reason, State, check
 from agent_ensemble.kernel.store import SchemaMismatch
 
@@ -292,7 +292,7 @@ def models(k, task):
 
 
 def test_tiers_default_to_the_profile_and_can_be_chosen(k):
-    for profile in ("coding", "research"):
+    for profile in PROFILES:
         assert tiers(k, k.create_project("x", 1, profile)) == ("strong", "standard")
     task = k.create_project("x", 1, lead_tier="light", worker_tier="strong")
     assert tiers(k, task) == ("light", "strong")

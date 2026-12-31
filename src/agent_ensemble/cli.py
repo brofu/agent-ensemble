@@ -615,7 +615,7 @@ def parser() -> argparse.ArgumentParser:
     s = add("new", new, "新建任务", needs_id=False)
     s.add_argument("goal", help="目标")
     s.add_argument("--budget", type=dollars, required=True, help="预算上限，美元")
-    s.add_argument("--profile", default="coding", help="环境模板：coding 或 research")
+    s.add_argument("--profile", default="coding", help="环境模板：coding、web（带浏览器，做网页用）或 research")
     s.add_argument("--attempts", type=int, default=3, help="最多尝试几次")
     s.add_argument("--timeout", type=int, default=60, help="每次执行的时长上限，分钟")
     add_tiers(s, "用模板默认值")

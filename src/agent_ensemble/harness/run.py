@@ -21,6 +21,7 @@ from claude_agent_sdk import (AgentDefinition, AssistantMessage, ClaudeAgentOpti
                               create_sdk_mcp_server, tool)
 
 from ..gateway import TASK_HEADER
+from ..kernel.profiles import PROFILES
 from . import tools
 from .services import End, Http, Kernel, MemoryStore, Unknown, Unreachable
 
@@ -48,6 +49,7 @@ SYSTEM = """你是执行一个任务的协调者。任务契约如下（JSON）�
 
 规则：
 - 工作文件放在 /workspace。命令和文件工具都在沙箱里执行。
+- 沙箱里有：{tools}。
 - 具体干活的细节交给 worker subagent，你负责理解目标、拆解和检查。
 - 做完用 submit 提交，不要自己宣布完成。
 - 只有必须由人决定的事才用 ask。
@@ -191,7 +193,8 @@ class Run:
         p = self.packet
         lead, worker = p["lead_model"], p["worker_model"]
         prompt = base / "system.md"
-        text = SYSTEM.format(contract=json.dumps(p["contract"], ensure_ascii=False, indent=2))
+        tools = PROFILES[p["profile"]].tools
+        text = SYSTEM.format(contract=json.dumps(p["contract"], ensure_ascii=False, indent=2), tools=tools)
         if p["input"]:
             text += PROJECT
         if p["history"]:
@@ -206,7 +209,7 @@ class Run:
             disallowed_tools=["Read(//**)"],  # 提示词里的 @路径 会读本机文件
             mcp_servers=servers, strict_mcp_config=True, setting_sources=[], skills=[], plugins=[],
             permission_mode="dontAsk",
-            agents={"worker": AgentDefinition(description="执行具体工作：写代码、跑命令、查资料", prompt=WORKER + (WORKER_PROJECT if p["input"] else ""),
+            agents={"worker": AgentDefinition(description="执行具体工作：写代码、跑命令、查资料", prompt=f"{WORKER}沙箱里有：{tools}。" + (WORKER_PROJECT if p["input"] else ""),
                                               tools=SANDBOX_TOOLS, model=worker)},
             hooks={"PreToolUse": [HookMatcher(hooks=[self.before_tool])],
                    "PostToolUse": [HookMatcher(hooks=[self.after_tool])],

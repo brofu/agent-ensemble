@@ -68,9 +68,11 @@ uv run ens down                               # 停止，数据保留
 ```
 
 - 对外只开放本机的 `127.0.0.1:8700`。上游 key 只交给 LLM Proxy。再次运行 `ens up` 是安全的；换 key 用 `uv run ens up --key`。
-- 镜像共约占 6 GB 磁盘。
+- 镜像共约占 10 GB 磁盘。
 - 数据在 `~/.agent-ensemble`（可用 `ENS_HOME` 改；内核库、产物、会话库、凭证）和 Docker 卷 `agent-ensemble_pgdata`（花费记录）。
 - 彻底删除：`uv run ens down` 之后运行 `docker volume rm agent-ensemble_pgdata`，删掉 `~/.agent-ensemble`，再用 `docker image rm` 删除 `ens-*`、`litellm/litellm`、`postgres` 镜像。
+
+做网页的任务用 `--profile web`：沙箱里有 Playwright 和浏览器，验收项可以真的打开页面操作。
 
 ### 在已有项目上改
 

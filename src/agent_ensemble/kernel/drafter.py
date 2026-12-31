@@ -59,7 +59,7 @@ PROMPT = """你为一个任务起草“契约”：做什么，以及怎样算�
 - 没有产物时必须不通过。批准前会在只有 check_files 的沙箱里试跑，任何一项通过就不能批准；\
 必要时在命令前加 test -e <产物路径> && 。
 - pytest 命令一律带 --noconftest，例如 python -m pytest --noconftest -q test_x.py。
-- 沙箱里有 Python 3.13、pytest、Node 24、npm、git 和编译工具链；只能联网到数据里列出的域名。
+- 沙箱里只有数据“环境模板”里列出的工具，只能联网到其中列出的域名。
 - command 不超过 32 KiB，长脚本放进 check_files。
 
 有当前契约和人的意见时，按意见修改，意见没有涉及的部分不要无故改动。"""
@@ -209,6 +209,7 @@ class Drafter:
         data = {
             "目标": self.kernel.task(task["id"])["events"][0]["data"].get("goal", task["contract"]["goal"]),
             "环境模板": {"名称": profile.name, "执行者能做的事": "在沙箱里执行命令、读写和修改文件",
+                     "沙箱里的工具": profile.tools,
                      "沙箱可访问的域名": list(profile.egress) or "无（断网）"},
             "当前契约": task["contract"],
             "人的意见": feedback,

@@ -1,6 +1,7 @@
 """harness 容器：真镜像、真记忆服务和沙箱服务（监听内部网桥的网关地址）+ 假模型、假内核。"""
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -14,6 +15,7 @@ import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
 
+from agent_ensemble.kernel.profiles import PROFILES
 from agent_ensemble.memory import server as memory
 from agent_ensemble.sandbox import server as sandbox
 from agent_ensemble.sandbox.docker import DockerProvider
@@ -275,6 +277,41 @@ def test_refuses_network_with_internet(names):
         with pytest.raises(PlatformError):
             await harness.create("r1", b"{}", 60)
         assert not labelled(scope)
+
+    asyncio.run(main())
+
+
+def test_web_image_runs_browsers_in_sandbox(images):
+    """沙箱的加固设置下，两种浏览器都能打开页面并操作。"""
+    script = b"""
+const { chromium, webkit } = require('playwright');
+(async () => {
+  const server = require('http').createServer((q, r) => {
+    r.setHeader('content-type', 'text/html');
+    r.end('<button onclick="this.textContent = 1 + 1">x</button>');
+  }).listen(8000);
+  for (const type of [chromium, webkit]) {
+    const browser = await type.launch();
+    const page = await browser.newPage();
+    await page.goto('http://127.0.0.1:8000/');
+    await page.click('button');
+    console.log(type.name(), await page.textContent('button'));
+    await browser.close();
+  }
+  server.close();
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+    async def main():
+        provider, profile = DockerProvider(), PROFILES["web"]
+        id = await provider.create(SandboxSpec("web-" + secrets.token_hex(6), profile.image,
+                                               profile.resources, max_lifetime=timedelta(minutes=5)))
+        try:
+            r = await provider.exec(id, ["/bin/sh", "-c", f"printf %s '{base64.b64encode(script).decode()}'"
+                                         " | base64 -d > t.cjs && node t.cjs"], {}, 60)
+            assert r.exit_code == 0 and r.stdout == b"chromium 2\nwebkit 2\n", r
+        finally:
+            await provider.destroy(id)
 
     asyncio.run(main())
 

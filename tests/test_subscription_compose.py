@@ -190,7 +190,7 @@ def test_subscription(deployment):
         {"id": "old", "kind": "program", "description": "旧的没坏", "command": check.format("old.js", 2),
          "regression": True},
         {"id": "new", "kind": "program", "description": "新的能用", "command": check.format("new.js", 3)}]})]
-    d.ens("new", "加一个游戏", "--budget", "1", "--input", str(source))
+    d.ens("new", "加一个游戏", "--budget", "1", "--profile", "web", "--input", str(source))
     assert "（回归）旧的没坏" in d.ens("draft", "T6")
     asked = json.dumps(model.requests[-1]["body"], ensure_ascii=False)
     assert "site/old.js" in asked and "不要引入框架 @/etc/hostname" in asked and "regression" in asked

@@ -18,7 +18,7 @@
 
 - [x] 1. 内核骨架：任务、状态机、记录、命令行
 - [x] 2. 沙箱服务：统一接口、Docker 实现、出口代理
-- [ ] 3a. 记忆服务：保存会话
+- [x] 3a. 记忆服务：保存会话
 - [ ] 3b. Harness：Claude Agent SDK 和自己的工具
 - [ ] 4. 预算和验收
 - [ ] 5. 全程联调
@@ -36,6 +36,7 @@ uv run ens contract T1 --set contract.json
 uv run ens approve T1
 uv run ens status T1
 uv run python -m agent_ensemble.sandbox       # 沙箱服务，目前还没有和内核连起来
+uv run python -m agent_ensemble.memory        # 记忆服务，同样还没有连起来
 uv run pytest                                 # 运行测试，沙箱部分需要 Docker 和 python:3.13-slim 镜像
 uv run pytest -m 'not docker'                 # 只跑不需要 Docker 的测试
 ```

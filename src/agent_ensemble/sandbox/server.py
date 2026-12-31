@@ -19,13 +19,18 @@ from typing import Any
 
 from aiohttp import web
 
+from ..http_util import bearer as _bearer
+from ..http_util import error as _error
+from ..http_util import json_body as _json
+from ..http_util import parse_grant
+from ..http_util import read as _read
+from ..http_util import unauthorized as _unauthorized
 from .provider import (Isolation, PlatformError, ResourceExceeded, Resources, SandboxError,
                        SandboxNotFound, SandboxProvider, SandboxSpec, Unsupported, workspace_path)
 
 log = logging.getLogger(__name__)
 
 MAX_FILES = 200 * 1024 * 1024
-MAX_JSON = 1024 * 1024
 MAX_EXEC_TIMEOUT = 600
 MAX_INFLIGHT = 16  # 每个沙箱同时处理的 Run 请求数
 MAX_SKIPPED_HEADER = 4000
@@ -40,38 +45,6 @@ class Grant:
     digest: bytes
     expires_at: float
     run_id: str
-
-
-def _error(status: int, kind: str, message: str) -> web.Response:
-    return web.json_response({"error": message, "kind": kind}, status=status)
-
-
-def _unauthorized() -> web.Response:
-    return _error(401, "unauthorized", "凭证无效")
-
-
-def _bearer(request: web.Request) -> bytes:
-    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    return token.encode("utf-8", "surrogateescape") if scheme == "Bearer" else b""
-
-
-async def _read(request: web.Request, limit: int) -> bytes:
-    data = bytearray()
-    async for chunk in request.content.iter_chunked(65536):
-        data += chunk
-        if len(data) > limit:
-            raise ResourceExceeded("请求内容超过大小限制")
-    return bytes(data)
-
-
-async def _json(request: web.Request, required: set[str], optional: set[str] = frozenset()) -> dict:
-    try:
-        body = json.loads(await _read(request, MAX_JSON))
-    except (ValueError, RecursionError):
-        raise ValueError("请求内容不是合法的 JSON") from None
-    if not isinstance(body, dict) or not required <= set(body) <= required | optional:
-        raise ValueError(f"需要字段 {sorted(required)}，可选 {sorted(optional)}")
-    return body
 
 
 def _skipped_header(skipped: list[str]) -> str:
@@ -204,15 +177,7 @@ class Service:
     async def put_grant(self, request: web.Request) -> web.Response:
         id = request.match_info["id"]
         body = await _json(request, {"token", "expires_at"})
-        token, expires = body["token"], body["expires_at"]
-        if not isinstance(token, str) or not 32 <= len(token) <= 512 or not token.isascii() \
-                or not token.isprintable() or " " in token:
-            raise ValueError("token 须为 32 到 512 个可见 ASCII 字符")
-        if isinstance(expires, bool) or not isinstance(expires, (int, float)):
-            raise ValueError("expires_at 须为 UTC 时间戳（秒）")
-        digest = hashlib.sha256(token.encode()).digest()
-        if hmac.compare_digest(digest, self.admin):
-            raise ValueError("不能用管理凭证作为 Run 凭证")
+        digest, expires = parse_grant(body, self.admin)
         info = await self._find(id)
         if id in self.destroyed:
             raise SandboxNotFound("沙箱不存在")

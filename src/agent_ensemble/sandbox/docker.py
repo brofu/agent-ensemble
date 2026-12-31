@@ -28,7 +28,8 @@ log = logging.getLogger(__name__)
 SANDBOX_ID = re.compile(r"ens-sb-[0-9a-f]{16}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 OUTPUT_LIMIT = 1 << 20
-EGRESS_BASE = "python:3.13-slim"
+# 按摘要固定，amd64 和 arm64 都有
+EGRESS_BASE = "python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f"
 TRANSFER_TIMEOUT = 120
 
 # $1 是目标路径。解析后仍须在 /workspace 下
@@ -274,7 +275,7 @@ class DockerProvider:
 
     async def _egress_image(self) -> str:
         source = Path(egress.__file__).read_bytes()
-        tag = f"ens-egress:{hashlib.sha256(source).hexdigest()[:12]}"
+        tag = f"ens-egress:{hashlib.sha256(EGRESS_BASE.encode() + source).hexdigest()[:12]}"
         async with self._image_lock:
             if await self._inspect("image", "inspect", tag):
                 return tag

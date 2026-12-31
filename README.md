@@ -24,25 +24,35 @@
 - [x] 4. 预算和验收：每个任务一个限额 key；在全新沙箱里检查，通过才算完成
 - [ ] 5. 全程联调
 
-目前任务能从提交走到验收通过，但只用假模型测过。LiteLLM 和三个服务要手工配置，见 `tests/test_e2e.py`；第 5 步会用 Docker Compose 配好。
+目前任务能从提交走到验收通过，但只用假模型测过。全部服务用 Docker Compose 一条命令启动。
 
 ## 试用
 
+需要一台装了 Docker（含 Compose）的 Linux 或 macOS（含 Apple 芯片）机器、[uv](https://docs.astral.sh/uv/) 和一个 Anthropic API key。Linux 上当前用户要能不加 `sudo` 运行 `docker`。
+
 ```bash
-uv sync
-uv run ens serve                              # 终端一：启动内核
-uv run ens new "导出 CSV" --budget 5          # 终端二；可加 --lead / --worker 选模型档位
-uv run ens contract T1 > contract.json        # 补上 acceptance 后：
-uv run ens contract T1 --set contract.json
-uv run ens approve T1
-uv run ens status T1                          # 状态、花费和验收结果
-uv run ens accept T1                          # 人工项：通过，或 ens reject T1 "意见"
-uv run ens fetch T1 ./out                     # 取回产物
-uv run python -m agent_ensemble.sandbox       # 沙箱服务
-uv run python -m agent_ensemble.memory        # 记忆服务
-uv run pytest                                 # 运行测试，沙箱部分需要 Docker 和 python:3.13-slim 镜像
-uv run pytest -m 'not docker'                 # 只跑不需要 Docker 的测试
+git clone <本仓库> agent-ensemble && cd agent-ensemble
+export ANTHROPIC_API_KEY=...        # 不设会提示输入（不回显）
+uv run ens up                       # 启动；首次要构建和下载镜像，需要几分钟
 ```
+
+然后走一个任务：
+
+```bash
+uv run ens new "写一个 add 函数" --budget 5   # 可加 --lead / --worker 选模型档位
+uv run ens contract T1 > contract.json        # 写契约：补上 acceptance（格式见下），再：
+uv run ens contract T1 --set contract.json
+uv run ens approve T1                         # 批准
+uv run ens status T1                          # 查看状态、花费和验收结果
+uv run ens accept T1                          # 验收人工项：通过，或 ens reject T1 "意见"
+uv run ens fetch T1 ./out                     # 取回产物
+uv run ens down                               # 停止，数据保留
+```
+
+- 对外只开放本机的 `127.0.0.1:8700`。上游 key 只交给 LLM Proxy。再次运行 `ens up` 是安全的；换 key 用 `uv run ens up --key`。
+- 镜像共约占 6 GB 磁盘。
+- 数据在 `~/.agent-ensemble`（可用 `ENS_HOME` 改；内核库、产物、会话库、凭证）和 Docker 卷 `agent-ensemble_pgdata`（花费记录）。
+- 彻底删除：`uv run ens down` 之后运行 `docker volume rm agent-ensemble_pgdata`，删掉 `~/.agent-ensemble`，再用 `docker image rm` 删除 `ens-*`、`litellm/litellm`、`postgres` 镜像。
 
 验收项的格式（程序项在 `/workspace` 里执行，退出码 0 为通过；没有产物时也能通过的项不会被批准）：
 
@@ -58,3 +68,14 @@ uv run pytest -m 'not docker'                 # 只跑不需要 Docker 的测试
 ```
 
 `check_files` 是检查用的文件，验收时覆盖同名的产物。
+
+## 开发和测试
+
+```bash
+uv sync
+uv run ens serve                              # 不用 Compose，只在本机启动内核
+uv run python -m agent_ensemble.sandbox       # 沙箱服务
+uv run python -m agent_ensemble.memory        # 记忆服务
+uv run pytest                                 # 全部测试，需要 Docker 和 python:3.13-slim 镜像
+uv run pytest -m 'not docker'                 # 只跑不需要 Docker 的测试
+```

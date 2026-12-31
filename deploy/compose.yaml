@@ -1,0 +1,111 @@
+# 由 ens up 使用，变量由它写进 ENS_HOME/compose.env。手动排查：
+#   docker compose --env-file ~/.agent-ensemble/compose.env -f deploy/compose.yaml logs
+name: ${ENS_COMPOSE_PROJECT:-agent-ensemble}
+
+x-service: &service
+  image: ens-services:dev
+  pull_policy: never
+  restart: unless-stopped
+  # 以当前用户运行，写到 ENS_HOME 的文件才归本人所有
+  user: "${ENS_UID}:${ENS_GID}"
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-health: &health
+  interval: 3s
+  timeout: 5s
+  retries: 20
+
+services:
+  postgres:
+    image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    env_file: "${ENS_HOME}/secrets/postgres.env"
+    environment: {POSTGRES_DB: litellm}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    networks: [db]
+    healthcheck:
+      <<: *health
+      # 走 TCP：初始化时的临时实例只监听本地套接字
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "litellm"]
+      start_period: 60s
+
+  litellm:
+    image: litellm/litellm@sha256:3da50b8ad7c69c7188b1da1bde3c42f0b60d87abdf4d931a374e916dfc041c31
+    restart: unless-stopped
+    env_file: "${ENS_HOME}/secrets/litellm.env"
+    environment: {LITELLM_LOCAL_MODEL_COST_MAP: "True"}
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes: ["./litellm.yaml:/app/config.yaml:ro"]
+    networks: [control, db, outside]
+    depends_on: {postgres: {condition: service_healthy}}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c",
+             "import urllib.request as u; u.urlopen('http://127.0.0.1:4000/health/readiness', timeout=4)"]
+      start_period: 300s  # 首次启动要建表
+
+  sandbox:
+    <<: *service
+    command: ["python", "-m", "agent_ensemble.sandbox"]
+    group_add: ["${ENS_DOCKER_GID}"]
+    environment:
+      ENS_HARNESS_NETWORK: ${ENS_HARNESS_NETWORK}
+      ENS_HARNESS_SCOPE: ${ENS_HARNESS_SCOPE}
+    volumes:
+      - "${ENS_HOME}/sandbox:/data"
+      - "${ENS_HOME}/secrets/sandbox-admin-token:/data/sandbox-admin-token:ro"
+      - "/var/run/docker.sock:/var/run/docker.sock"  # 只有这个服务能控制 Docker
+    networks: [control]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8701), 4)"]
+
+  memory:
+    <<: *service
+    command: ["python", "-m", "agent_ensemble.memory"]
+    volumes:
+      - "${ENS_HOME}/memory:/data"
+      - "${ENS_HOME}/secrets/memory-admin-token:/data/memory-admin-token:ro"
+    networks: [control]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8702), 4)"]
+
+  kernel:
+    <<: *service
+    command: ["python", "-m", "agent_ensemble.cli", "serve"]
+    stop_grace_period: 60s  # 停之前要清理 harness 和沙箱
+    environment:
+      ENS_SANDBOX_URL: http://sandbox:8701
+      ENS_MEMORY_URL: http://memory:8702
+      ENS_PROXY_URL: http://litellm:4000
+      ENS_HARNESS_KERNEL_URL: http://kernel:8700
+    volumes:
+      - "${ENS_HOME}/kernel:/data"
+      - "${ENS_HOME}/artifacts:/data/artifacts"
+      - "${ENS_HOME}/token:/data/token:ro"
+      - "${ENS_HOME}/secrets/sandbox-admin-token:/data/sandbox-admin-token:ro"
+      - "${ENS_HOME}/secrets/memory-admin-token:/data/memory-admin-token:ro"
+      - "${ENS_HOME}/secrets/proxy-admin-key:/data/proxy-admin-key:ro"
+    ports: ["127.0.0.1:${ENS_KERNEL_PORT}:8700"]
+    networks: [control, outside]
+    depends_on:
+      sandbox: {condition: service_healthy}
+      memory: {condition: service_healthy}
+      litellm: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8700), 4)"]
+
+networks:
+  control:  # harness 容器也接在这里
+    name: ${ENS_HARNESS_NETWORK}
+    internal: true
+  db:
+    internal: true
+  outside: {}
+
+volumes:
+  pgdata: {}

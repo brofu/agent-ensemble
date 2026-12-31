@@ -57,7 +57,7 @@ def call(method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
     try:
         token = (home() / "token").read_text().strip()
     except FileNotFoundError:
-        sys.exit("还没有启动过内核。请先运行：ens serve")
+        sys.exit("还没有启动过内核。请先运行：ens up（开发时用 ens serve）")
     url = os.environ.get("ENS_URL", f"http://{HOST}:{port()}")
     request = urllib.request.Request(
         url + path, method=method, data=None if body is None else json.dumps(body).encode(),
@@ -74,7 +74,7 @@ def call(method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
             message = f"内核返回错误 {e.code}"
         sys.exit(f"失败：{message}")
     except urllib.error.URLError as e:
-        sys.exit(f"连不上内核（{e.reason}）。请先运行：ens serve")
+        sys.exit(f"连不上内核（{e.reason}）。请先运行：ens up（开发时用 ens serve）")
 
 
 def money(micros: int) -> str:
@@ -90,6 +90,11 @@ def line(t: dict[str, Any]) -> str:
 
 def size(n: int) -> str:
     return f"{n} B" if n < 1024 else f"{n / 1024:.1f} KiB" if n < 1 << 20 else f"{n / (1 << 20):.1f} MiB"
+
+
+def local(path: str) -> Path:
+    """记录里是内核那边的路径；内核在容器里时换成本机 ENS_HOME 下的。"""
+    return Path(path) if Path(path).exists() else home() / "artifacts" / Path(path).name
 
 
 def show_delivery(run_id: int, delivery: dict[str, Any]) -> None:
@@ -181,7 +186,7 @@ def show(t: dict[str, Any]) -> None:
             show_delivery(r["id"], r["delivery"])
         for e in t["events"]:
             if e["kind"] == "partial" and e["run_id"] == r["id"]:
-                print(f"    未完成的产物：{e['data']['path']}" if "path" in e["data"]
+                print(f"    未完成的产物：{local(e['data']['path'])}" if "path" in e["data"]
                       else f"    未完成的产物没能保存：{e['data']['error']}")
         show_acceptance(t, r["id"])
     if waiting := judging(t):
@@ -237,6 +242,18 @@ def serve(_: argparse.Namespace) -> None:
     started = "、".join(f"http://{h}:{port()}" for h in hosts)
     web.run_app(app, host=hosts, port=port(), shutdown_timeout=5,
                 print=lambda _: print(f"内核已启动：{started}", flush=True))
+
+
+def up(a: argparse.Namespace) -> None:
+    from . import deploy
+
+    deploy.up(a.key)
+
+
+def down(_: argparse.Namespace) -> None:
+    from . import deploy
+
+    deploy.down()
 
 
 def tiers(a: argparse.Namespace) -> dict[str, str]:
@@ -402,7 +419,10 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--lead", choices=list(TIERS), help=f"主模型档位，省略则{default}")
         s.add_argument("--worker", choices=list(TIERS), help=f"干活模型档位，省略则{default}")
 
-    add("serve", serve, "启动内核", needs_id=False)
+    s = add("up", up, "用 Docker Compose 启动全部服务", needs_id=False)
+    s.add_argument("--key", action="store_true", help="更换 Anthropic API key")
+    add("down", down, "停止全部服务，保留数据", needs_id=False)
+    add("serve", serve, "只启动内核（开发用）", needs_id=False)
     s = add("new", new, "新建任务", needs_id=False)
     s.add_argument("goal", help="目标")
     s.add_argument("--budget", type=dollars, required=True, help="预算上限，美元")
@@ -437,3 +457,7 @@ def parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = parser().parse_args()
     args.fn(args)
+
+
+if __name__ == "__main__":  # 容器里用 python -m agent_ensemble.cli serve
+    main()

@@ -11,11 +11,13 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from . import project
 from .kernel.profiles import TIERS
 
 MAX_USAGE = 2.0
@@ -29,6 +31,7 @@ OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败"
 HOST, PORT = "127.0.0.1", 8700
 PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
 DRAFT_WAIT = 700  # 起草最多调两次模型，每次 300 秒
+UPLOAD_WAIT = 300
 OUTPUT_LINES = 10
 MOCK_NOTE = "mock：模型是假的，花费是模拟的"
 SUBSCRIPTION_NOTE = "订阅模式（实验，仅限本人）：消耗订阅额度，花费是按 API 价格折算的模拟值"
@@ -75,20 +78,23 @@ def task_id(text: str) -> int:
     return int(digits)
 
 
-def call(method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
+def call(method: str, path: str, body: Any = None, timeout: float = 30, raw: bool = False) -> Any:
+    """body 是 bytes 时原样发送；raw 时返回内容不按 JSON 解析。"""
     try:
         token = (home() / "token").read_text().strip()
     except FileNotFoundError:
         sys.exit("还没有启动过内核。请先运行：ens up（开发时用 ens serve）")
     url = os.environ.get("ENS_URL", f"http://{HOST}:{port()}")
     request = urllib.request.Request(
-        url + path, method=method, data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        url + path, method=method,
+        data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/x-tar" if isinstance(body, bytes) else "application/json"})
     # 内核在本机，不走系统代理，免得凭证外泄
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=timeout) as response:
-            return json.load(response)
+            return response.read() if raw else json.load(response)
     except urllib.error.HTTPError as e:
         try:
             message = json.load(e)["error"]
@@ -186,7 +192,8 @@ def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
         rows += [f"{label}：{text}" for text in c.get(key, [])]
     for item in c.get("acceptance", []):
         check = f"  $ {item['command']}" if item["kind"] == "program" else "  （由你判断）"
-        rows.append(f"验收 [{item['id']}] {item['description']}{check}")
+        mark = "（回归）" if item.get("regression") else ""
+        rows.append(f"验收 [{item['id']}] {mark}{item['description']}{check}")
     if not c.get("acceptance"):
         rows.append("验收：还没有，批准前必须补上")
     lines = [line for row in rows for line in ("  " + clean(row).replace("\n", "\n    ")).split("\n")]
@@ -206,6 +213,8 @@ def show(t: dict[str, Any]) -> None:
     if t.get("waiting_for"):
         print(f"  正在等：{t['waiting_for']}")
     print(f"  档位：主模型 {t['lead_tier']}，干活模型 {t['worker_tier']}")
+    if record := t.get("input"):
+        print(f"  带入的项目：{record['files']} 个文件，{size(record['size'])}，sha256 {record['sha256'][:12]}")
     show_contract(t)
     for q in t["questions"]:
         print(f"  提问：{indent(q['question'])}\n  答复：{indent(q['answer'] or '等待你答复')}")
@@ -224,12 +233,15 @@ def show(t: dict[str, Any]) -> None:
         for item in waiting[1]:
             print(f"  待你判定 [{clean(item['id'])}] {clean(item['description'])}")
         print(f"  判定：ens accept T{t['id']}，或 ens reject T{t['id']} \"意见\"")
+    diff_hint(t)
     print("历史")
     for e in t["events"]:
         if e["kind"] == "partial":
             continue
         if e["kind"] == "contract":
             what = f"契约改为第 {e['data']['version']} 版"
+        elif e["kind"] == "input":
+            what = f"带入项目（{e['data']['files']} 个文件，sha256 {e['data']['sha256'][:12]}）"
         elif e["kind"] == "checked":
             what = f"Run {e['run_id']} 的程序项验收完，等人判定"
         elif e["kind"] == "reviewed":
@@ -244,6 +256,12 @@ def show(t: dict[str, Any]) -> None:
             if detail := e["data"].get("detail"):
                 what += f"：{detail[:200]}"
         print(f"  {e['at'][:19].replace('T', ' ')} UTC  {e['actor']:<9} {what}")
+
+
+def diff_hint(t: dict[str, Any]) -> None:
+    if t.get("input") and any(r["outcome"] == "submitted" for r in t["runs"]):
+        print(f"  查看改动：ens diff T{t['id']}；导出补丁：ens diff T{t['id']} --output T{t['id']}.patch"
+              "（应用前先看改动）")
 
 
 def read_contract(path: str) -> Any:
@@ -266,7 +284,7 @@ def serve(_: argparse.Namespace) -> None:
     try:
         kernel = Kernel(home() / "kernel.db")
     except SchemaMismatch as e:
-        sys.exit(f"启动失败：{e}。本版本不支持迁移，请把旧库移走，或用 ENS_HOME 指定新目录")
+        sys.exit(f"启动失败：{e}。请把旧库移走，或用 ENS_HOME 指定新目录")
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
     hosts = [h.strip() for h in os.environ.get("ENS_LISTEN", HOST).split(",") if h.strip()] or [HOST]
     app = make_app(kernel, token, Dispatcher(kernel, Config.from_env(home())))
@@ -317,11 +335,41 @@ def tiers(a: argparse.Namespace) -> dict[str, str]:
 
 def new(a: argparse.Namespace) -> None:
     note_mode()
+    packed = read_project(a) if a.input is not None else None  # 打包不成就不建任务
+    if a.context and packed is None:
+        sys.exit("--context 只能和 --input 一起用")
     t = call("POST", "/v1/tasks", {
         "goal": a.goal, "budget_micros": a.budget, "profile": a.profile,
         "max_attempts": a.attempts, "timeout_s": a.timeout * 60, **tiers(a)})
+    if packed:
+        query = urllib.parse.urlencode([("context", c) for c in a.context])
+        try:
+            t = call("PUT", f"/v1/tasks/{t['id']}/input?{query}", packed, UPLOAD_WAIT)
+        except SystemExit:
+            call("POST", f"/v1/tasks/{t['id']}/cancel", {})
+            print(f"项目没有传上去，T{t['id']} 已取消", file=sys.stderr)
+            raise
     show(t)
     print(f"可以让模型起草契约：ens draft T{t['id']}")
+
+
+def read_project(a: argparse.Namespace) -> bytes:
+    """打包要带入的目录，上传前说清楚带了什么。"""
+    try:
+        data, info = project.pack(a.input, exclude=home())
+    except (OSError, ValueError, tarfile.TarError) as e:
+        sys.exit(f"带不了项目：{clean(str(e))}")
+    a.context = list(dict.fromkeys(posixpath.normpath(c) for c in a.context))
+    if missing := [c for c in a.context if c not in info["files"]]:
+        sys.exit("带入的文件里没有 --context 指定的：" + clean("、".join(missing)) + "（用相对 --input 目录的路径）")
+    changes = {None: "不是 git 仓库，目录里的文件全部带上", True: "含未提交的改动", False: "没有未提交的改动"}
+    print(f"带入 {len(info['files'])} 个文件，{size(info['size'])}；{changes[info['dirty']]}")
+    for key, label in (("secrets", "文件名像凭证，没有带上"), ("special", "不是普通文件或链接，已跳过")):
+        if names := info[key]:
+            print(f"{label}：{clean('、'.join(names[:50]))}" + (f" 等 {len(names)} 个" if len(names) > 50 else ""))
+    if not is_mock():
+        print("起草和执行时，这些内容会发给模型（Anthropic API）。", flush=True)
+    return data
 
 
 def draft(a: argparse.Namespace) -> None:
@@ -416,7 +464,10 @@ def waiting_review(a: argparse.Namespace) -> tuple[dict[str, Any], int, list[dic
 
 def review(task: int, run_id: int, results: dict[str, bool], comment: str) -> None:
     body = {"run_id": run_id, "results": results, "comment": comment}
-    print(line(call("POST", f"/v1/tasks/{task}/review", body)))
+    t = call("POST", f"/v1/tasks/{task}/review", body)
+    print(line(t))
+    if t["state"] == "done":
+        diff_hint(t)
 
 
 def accept(a: argparse.Namespace) -> None:
@@ -463,6 +514,51 @@ def fetch(a: argparse.Namespace) -> None:
     except (OSError, ValueError, tarfile.TarError) as e:
         sys.exit(f"取产物失败：{clean(str(e))}")
     print(f"Run {run['id']} 的产物已解包到 {target}")
+
+
+def diff(a: argparse.Namespace) -> None:
+    """把最近一次交付和带入的项目比较。两边都只在内存里读。"""
+    t = call("GET", f"/v1/tasks/{a.id}")
+    if not (record := t.get("input")):
+        sys.exit(f"T{a.id} 没有带入项目，用 ens fetch 取产物")
+    run = next((r for r in reversed(t["runs"]) if r["outcome"] == "submitted"), None)
+    if not run:
+        sys.exit(f"T{a.id} 还没有交付过产物")
+    item = run["delivery"]["artifacts"][0]
+    original = call("GET", f"/v1/tasks/{a.id}/input", timeout=UPLOAD_WAIT, raw=True)
+    try:
+        delivered = (home() / "artifacts" / f"run-{run['id']}" / item["file"]).read_bytes()
+        for data, expected in ((original, record["sha256"]), (delivered, item["sha256"])):
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError("归档与记录不一致")
+        old, _ = project.entries(original)
+        new, skipped = project.entries(delivered)
+        changes, text, patch = project.diff(old, new)
+        if a.output:
+            Path(a.output).write_bytes(patch)
+    except (OSError, ValueError, tarfile.TarError) as e:
+        sys.exit(f"比较失败：{clean(str(e))}")
+    # 安装目录里的不算（虚拟环境常有指到外面的链接），它们本来就不交付
+    listed = item["skipped"]["names"]
+    dropped = [n for n in [*listed, *skipped]
+               if not {".git", ".home", *project.CACHES} & set(n.split("/"))]
+    if dropped or item["skipped"]["total"] > len(listed):
+        print(f"注意：交付物里有不安全的内容（例如指到外面的链接）被丢掉了，下面的改动可能因此不全："
+              f"{clean('、'.join(dropped[:20]))}")
+    if not changes:
+        return print(f"Run {run['id']} 的交付和带入的项目相比没有改动")
+    names = {"A": "新增", "M": "修改", "D": "删除", "T": "类型改变"}
+    print(f"Run {run['id']} 相对带入项目的改动：")
+    for kind, path, binary in changes:
+        print(f"  {names.get(kind, kind)}  {indent(path)}" + ("（二进制）" if binary else ""))
+    if a.output:
+        print(f"补丁已写到 {a.output}。应用前请先看改动。然后在原项目目录运行：git apply {Path(a.output).absolute()}\n"
+              "（原目录是某个 git 仓库的子目录时，在仓库根目录运行，并加 --directory=子目录）")
+    else:
+        print()
+        # 按 \n 分行，免得 \r 被当成换行
+        print(clean(text.decode("utf-8", "replace")), end="")
+        print(f"\n看过没问题后导出补丁：ens diff T{a.id} --output T{a.id}.patch，再在原项目目录 git apply")
 
 
 def unpack(run_id: int, artifacts: list[dict[str, Any]], root: Path) -> None:
@@ -523,6 +619,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--attempts", type=int, default=3, help="最多尝试几次")
     s.add_argument("--timeout", type=int, default=60, help="每次执行的时长上限，分钟")
     add_tiers(s, "用模板默认值")
+    s.add_argument("--input", metavar="目录", help="带入已有项目，在它的副本上改（不会写这个目录）")
+    s.add_argument("--context", metavar="相对路径", action="append", default=[],
+                   help="起草时额外给模型看的项目文件，可多次")
     s = add("draft", draft, "让模型起草或修改契约")
     s.add_argument("feedback", nargs="?", default="", help="修改意见")
     s = add("contract", contract, "查看或修改契约（JSON）")
@@ -542,6 +641,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--item", nargs="+", action="extend", metavar="id", help="不通过的人工项，省略则全部")
     s = add("fetch", fetch, "把产物解包到新目录")
     s.add_argument("directory", help="目标目录，须不存在或为空")
+    s = add("diff", diff, "查看交付相对带入项目的改动")
+    s.add_argument("--output", metavar="文件", help="写成 git apply 能用的补丁")
     s = add("reopen", reopen, "重开失败的任务")
     s.add_argument("--budget", type=dollars, help="新的预算总上限，美元，含已花掉的部分")
     s.add_argument("--contract", metavar="文件", help="新的契约")

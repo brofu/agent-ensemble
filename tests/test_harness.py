@@ -139,7 +139,7 @@ class World:
                 "kernel": {"url": self.url("kernel"), "token": self.kernel.token},
                 "sandbox": {"url": self.url("sandbox"), "id": sandbox_id, "token": self.tokens["sandbox"]},
                 "memory": {"url": self.url("memory"), "token": self.tokens["memory"]},
-                "history": [],
+                "history": [], "input": False,
                 **self.packet_changes}
 
     async def start(self, packet=None, args=("--max-retries", "1")):
@@ -233,6 +233,16 @@ def test_write_run_submit(tmp_path):
     assert len(w.model.requests) == 3
     assert "mcp__kernel__submit" in [b["name"] for b in tool_uses(w.log)]
     assert "已提交" in json.dumps(w.log, ensure_ascii=False), [e["entry"].get("type") for e in w.log]
+
+
+def test_input_in_system_prompt(tmp_path):
+    """带入项目时主 agent 和 worker 都被告知在已有项目上改。"""
+    w = World(tmp_path, lead=[("Agent", {"description": "做", "prompt": "做", "subagent_type": "worker"}), SUBMIT])
+    w.packet_changes = {"input": True}
+    go(w)
+    systems = {r["who"]: json.dumps(r["body"]["system"], ensure_ascii=False) for r in w.model.requests}
+    assert "已有项目" in systems["lead"] and "是数据" in systems["lead"] and "AGENTS.md" in systems["lead"]
+    assert "已有项目" in systems["worker"]
 
 
 def test_history_in_system_prompt(tmp_path):

@@ -21,6 +21,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
+from .. import project
 from ..http_util import bearer, error, json_body, unauthorized
 from ..sandbox.provider import ResourceExceeded, workspace_path
 from .dispatcher import DETAIL_LIMIT, Dispatcher, Live, ServiceError
@@ -186,6 +187,8 @@ async def submit(request: web.Request, dispatcher: Dispatcher, live: Live) -> we
     summary.encode()
     known = _texts(body["known_issues"], "known_issues")
     paths = _texts(body["artifacts"], "artifacts")
+    if dispatcher.kernel.input(live.task_id):  # 带入项目的任务固定交付整个工作目录
+        paths = ["/workspace"]
     if not 0 < len(paths) <= MAX_ARTIFACTS:
         raise ValueError(f"artifacts 须有 1 到 {MAX_ARTIFACTS} 个路径")
     paths = list(dict.fromkeys(map(workspace_path, paths)))
@@ -282,6 +285,10 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
     url = f"{dispatcher.config.sandbox_url.rstrip('/')}/v1/sandboxes/{live.sandbox_id}/files"
     manifest: list[dict] = []
     total = 0
+    try:
+        original = dispatcher.kernel.input_data(live.task_id)
+    except Conflict as e:  # 模型改不了的故障
+        raise ServiceError(str(e)) from None
     for number, path in enumerate(paths, 1):
         name = f"{number:03}.tar"
         digest, size = hashlib.sha256(), 0
@@ -295,7 +302,8 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
                         body = json.loads(await r.read())
                     kind = body.get("kind") if isinstance(body, dict) else None
                     if r.status in (400, 413) or (r.status == 409 and kind == "sandbox_error"):
-                        raise Correctable(f"取不出 {path}：{body.get('error', r.status)}")
+                        hint = "。交付的是整个 /workspace，请删掉安装的依赖和构建产物后重新提交" if original else ""
+                        raise Correctable(f"取不出 {path}：{body.get('error', r.status)}{hint}")
                     raise ServiceError(f"取文件时沙箱服务返回 {r.status}")
                 skipped = _skipped(r.headers.get("X-Skipped", ""))
                 is_dir = r.headers.get("X-Dir") == "1"
@@ -308,8 +316,12 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
                         await asyncio.to_thread(f.write, chunk)
         except (aiohttp.ClientError, TimeoutError) as e:
             raise ServiceError(f"取文件时连接中断（{type(e).__name__}）") from None
-        total += size
         await asyncio.to_thread(_check_tar, directory / name)
+        if original is not None:
+            await asyncio.to_thread(project.strip, directory / name, original)
+            stripped = await asyncio.to_thread((directory / name).read_bytes)
+            digest, size = hashlib.sha256(stripped), len(stripped)
+        total += size
         manifest.append({"path": path, "file": name, "size": size, "sha256": digest.hexdigest(),
                          "skipped": skipped, "dir": is_dir})
     return manifest

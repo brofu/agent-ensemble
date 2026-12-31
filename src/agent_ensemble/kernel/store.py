@@ -5,7 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 4  # 表结构版本，记在 PRAGMA user_version
+VERSION = 5  # 表结构版本，记在 PRAGMA user_version
+UPGRADABLE = (4,)  # 只是少了新表，建表时补上即可
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -45,6 +46,13 @@ CREATE TABLE IF NOT EXISTS runs (
     lead_model TEXT NOT NULL,    -- 开始时由档位解析出的型号
     worker_model TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inputs (  -- 任务带入的已有项目，归档在 inputs/ 下
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    context TEXT NOT NULL      -- 起草时要给模型看的文件，JSON 列表
+);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON runs(task_id) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS questions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +84,7 @@ BEGIN SELECT RAISE(ABORT, 'runs are kept forever'); END;
 
 
 class SchemaMismatch(Exception):
-    """已有的库与当前版本不符。不做迁移。"""
+    """已有的库与当前版本不符，也升不上来。"""
 
 
 def _check_version(path: Path) -> None:
@@ -90,7 +98,7 @@ def _check_version(path: Path) -> None:
         used = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'tasks'").fetchone()
     finally:
         db.close()
-    if used and version != VERSION:
+    if used and version not in (VERSION, *UPGRADABLE):
         raise SchemaMismatch(f"库 {path} 的版本是 {version}，当前程序需要版本 {VERSION}")
 
 

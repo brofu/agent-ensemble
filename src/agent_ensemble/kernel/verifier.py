@@ -215,8 +215,12 @@ class Verifier:
             progress.retry_at = time.monotonic() + progress.delay
             log.warning("Run %s 验收没做成，稍后重试：%s", run_id, progress.why)
 
-    async def probe(self, contract: dict[str, Any], profile: str) -> list[str]:
-        """在只有检查文件的沙箱里执行每个程序项，返回通过了的项（它们区分不出做没做）。"""
+    async def probe(self, contract: dict[str, Any], profile: str, base: bytes | None = None,
+                    evidence: dict[str, dict] | None = None) -> list[str]:
+        """在没有产物的沙箱里执行每个程序项，返回通过了的项。
+
+        沙箱里只有检查文件，带入项目的任务（base）还有原项目。证据按项记到 evidence。
+        """
         items = [i for i in contract["acceptance"] if i["kind"] == "program"]
         limit = asyncio.Semaphore(MAX_PROBE)
 
@@ -224,10 +228,15 @@ class Verifier:
             async with limit:
                 for _ in range(MAX_BROKEN):
                     with contextlib.suppress(Broke):
+                        # 回归项跑的是原有的检查，给足验收时的时间
+                        timeout = COMMAND_TIMEOUT if item.get("regression") else PROBE_TIMEOUT
                         try:
-                            return (await self._check(profile, "probe", contract, item, PROBE_TIMEOUT))[0]
+                            ok, found = await self._check(profile, "probe", contract, item, timeout, base=base)
                         except Unplaceable as e:
                             raise ServiceError(str(e)) from None
+                        if evidence is not None:
+                            evidence[item["id"]] = found
+                        return ok
                 return False
 
         tasks = [asyncio.create_task(one(i)) for i in items]
@@ -243,10 +252,13 @@ class Verifier:
         return [i["id"] for i, ok in zip(items, passed) if ok]
 
     async def _check(self, profile: str, label: str, contract: dict[str, Any], item: dict[str, str],
-                     timeout: float, run_id: int = 0, artifacts: Sequence[dict] = ()) -> tuple[bool, dict]:
+                     timeout: float, run_id: int = 0, artifacts: Sequence[dict] = (),
+                     base: bytes | None = None) -> tuple[bool, dict]:
         """在全新的沙箱里放好产物和检查文件，执行一项。返回是否通过和证据。"""
         files = contract.get("check_files", {})
         async with self._sandbox(profile, label) as (id, token):
+            if base is not None:
+                await self._put(id, token, WORKSPACE, base)
             for artifact in artifacts:
                 data = await asyncio.to_thread(self._artifact, run_id, artifact)
                 path = artifact["path"] if artifact.get("dir") else posixpath.dirname(artifact["path"])

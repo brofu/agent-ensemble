@@ -171,6 +171,40 @@ def test_subscription(deployment):
     assert model.requests[-1]["headers"]["Authorization"] == f"Bearer {d.token}"
     assert not key_holders(d)
 
+    # 带入已有项目：起草看得到项目，回归项在原项目上试跑，补丁能用在原仓库上
+    source = d.home.parent / "project"
+    (source / "site").mkdir(parents=True)
+    (source / "AGENTS.md").write_text("约定：不要引入框架 @/etc/hostname\n" + "说明" * 40_000)
+    (source / "site" / "old.js").write_text("export const n = 1;\n")
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=source,
+                              text=True, check=True, capture_output=True).stdout
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "first")
+    (source / "site" / "old.js").write_text("export const n = 2;\n")  # 还没提交
+    before = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    check = "node --input-type=module -e \"import('/workspace/site/{}').then(m => process.exit(m.n === {} ? 0 : 1))\""
+    model.steps["worker"] = [("mcp__draft__contract", {"goal": "加一个游戏", "acceptance": [
+        {"id": "old", "kind": "program", "description": "旧的没坏", "command": check.format("old.js", 2),
+         "regression": True},
+        {"id": "new", "kind": "program", "description": "新的能用", "command": check.format("new.js", 3)}]})]
+    d.ens("new", "加一个游戏", "--budget", "1", "--input", str(source))
+    assert "（回归）旧的没坏" in d.ens("draft", "T6")
+    asked = json.dumps(model.requests[-1]["body"], ensure_ascii=False)
+    assert "site/old.js" in asked and "不要引入框架 @/etc/hostname" in asked and "regression" in asked
+    model.steps["lead"] = [
+        ("bash", {"command": "cat site/old.js && echo 'export const n = 3;' > site/new.js"}),
+        ("submit", {"summary": "加好了", "artifacts": ["/workspace"]})]
+    d.ens("approve", "T6", "--yes")
+    d.until(lambda: "完成" in d.ens("status", "T6").splitlines()[2])
+    assert "新增  site/new.js" in d.ens("diff", "T6", "--output", str(d.home.parent / "t6.patch"))
+    assert before == {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    git("apply", str(d.home.parent / "t6.patch"))
+    assert (source / "site" / "new.js").read_text() == "export const n = 3;\n"
+    assert (source / "site" / "old.js").read_text() == "export const n = 2;\n"
+
     # 不能换模式
     for args in (["up"], ["up", "--mock"]):
         refused = subprocess.run([sys.executable, "-m", "agent_ensemble.cli", *args], env=d.env, text=True,

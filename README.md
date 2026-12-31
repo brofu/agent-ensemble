@@ -72,6 +72,20 @@ uv run ens down                               # 停止，数据保留
 - 数据在 `~/.agent-ensemble`（可用 `ENS_HOME` 改；内核库、产物、会话库、凭证）和 Docker 卷 `agent-ensemble_pgdata`（花费记录）。
 - 彻底删除：`uv run ens down` 之后运行 `docker volume rm agent-ensemble_pgdata`，删掉 `~/.agent-ensemble`，再用 `docker image rm` 删除 `ens-*`、`litellm/litellm`、`postgres` 镜像。
 
+### 在已有项目上改
+
+```bash
+uv run ens new "给 CLI 加 --json 输出" --budget 5 --input ~/code/myproj --context docs/cli.md
+uv run ens draft T1                                  # 之后和上面一样：approve、status、accept
+uv run ens diff T1                                   # 相对带入内容的改动
+uv run ens diff T1 --output T1.patch                 # 看过没问题后：cd ~/code/myproj && git apply <补丁>
+```
+
+- 带入的是一份副本，原目录不会被写。git 仓库里取已跟踪的和未忽略的文件（含未提交的改动），否则取全部；都不含 `.git`。上限 100 MB、2 万个文件；文件名像凭证的（`.env`、`*.pem`、`id_rsa` 等）不带。带入的内容会发给模型。
+- 交付的是整个工作目录（去掉 `.git`、`node_modules` 等安装目录和缓存），沙箱里不带项目的依赖。
+- 验收项加 `"regression": true` 表示“原来就通过，改完仍要通过”：批准前要在原项目上通过，其余程序项在原项目上必须不通过。
+- 原目录是某个 git 仓库的子目录时，在仓库根运行 `git apply --directory=<子目录>`。
+
 验收项的格式（程序项在 `/workspace` 里执行，退出码 0 为通过；没有产物时也能通过的项不会被批准）：
 
 ```json

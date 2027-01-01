@@ -296,7 +296,7 @@ def test_tools_and_errors(tmp_path):
     assert [error for _, error, _ in results] == [
         False, False, True, True, True, False, False, True, False, True, True, True, True, True], results
     assert "任务编号 2" in texts[0] and "批准" in texts[0]
-    assert '"预算（美元）": 2.5' in texts[5] and '"花费（美元）": 0.01' in texts[5] and "写小游戏" in texts[5]
+    assert '"预算（美元）": 2.5' in texts[5] and '花费（美元，可能晚几秒）": 0.01' in texts[5] and "写小游戏" in texts[5]
     assert "易读" in texts[6] and "验收项" in texts[6]
     assert texts[10] == "没有任务 9" and "请稍后重试" in texts[11]
     assert all("list_tasks" in t and "不要直接重提" in t for t in texts[12:14]), texts[12:14]

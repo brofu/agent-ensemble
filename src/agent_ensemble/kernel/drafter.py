@@ -243,6 +243,12 @@ class Drafter:
                 contract, questions = await ask(task, model, feedback)
             finally:
                 await self._disable(task)
+            if notify:  # 上级马上会去看这个任务，先把起草的花费记上。读不到不要紧，调度器随后会补
+                try:
+                    if (spent := await self.d.proxy.spent(task)) is not None:
+                        self.kernel.record_spent(task_id, spent)
+                except ServiceError as e:
+                    log.warning("任务 %s 起草后读花费失败：%s", task_id, e)
             self.kernel.set_contract(task_id, contract, drafted_from=version, model=model, request=request,
                                      questions=questions if notify else None)
             return questions

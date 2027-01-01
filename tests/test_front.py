@@ -17,6 +17,7 @@ from agent_ensemble.kernel import store as storing
 from agent_ensemble.kernel.dispatcher import Config
 from agent_ensemble.kernel.kernel import Conflict, Kernel, NotFound
 from agent_ensemble.kernel.proxy import Proxy as Client
+from agent_ensemble.kernel.proxy import ServiceError
 from agent_ensemble.kernel.states import Actor, IllegalTransition, Reason, State
 from test_dispatcher import HUMAN, SUBMIT, Harness, World, auth, idle_script, no_internal_errors, run  # noqa: F401
 from test_draft import GOOD, Drafting, reply
@@ -668,6 +669,30 @@ def test_propose_lowers_the_cap_and_child_is_drafted(tmp_path):
             assert body["delivery"]["summary"] == "好了" and body["checks"]["results"] == {"p": True}
             assert body["question"] == {"question": "哪种？", "answer": "甲"}
             await w.until(lambda: w.cap_of(root) == 10)  # 没花的钱退回来
+
+    run(main())
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_draft_cost_is_recorded_before_the_front_is_told(tmp_path, monkeypatch, broken):
+    async def main():
+        async with front_world(tmp_path) as w:
+            w.proxy.gate = asyncio.Event()
+            root = w.chat()
+            h, _ = await w.front(root)
+            child = (await propose(h, USD))[1]["task_id"]
+            await w.until(lambda: w.proxy.asked)
+            w.proxy.keys[w.key(child)]["spend"] = 0.2
+            if broken:  # 读不到花费不影响起草
+                async def fail(self, task):
+                    raise ServiceError("坏了")
+                monkeypatch.setattr(Client, "spent", fail)
+            save, seen = w.kernel.set_contract, []
+            monkeypatch.setattr(w.kernel, "set_contract", lambda task, *a, **k: (
+                seen.append(w.task(task)["spent_micros"]), save(task, *a, **k))[1])
+            w.proxy.gate.set()
+            await w.until(lambda: w.task(child)["contract_version"] == 2)
+            assert seen == [0 if broken else USD // 5]
 
     run(main())
 

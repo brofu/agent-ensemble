@@ -139,7 +139,7 @@ def _usd(micros: int) -> float:
 def _brief(task: dict) -> dict:
     return {"编号": task["id"], "目标": task["goal"], "模板": task["profile"], "状态": task["state"],
             "原因": task["reason"], "预算（美元）": _usd(task["budget_micros"]),
-            "花费（美元）": _usd(task["spent_micros"])}
+            "已记账的花费（美元，可能晚几秒）": _usd(task["spent_micros"])}
 
 
 def _show(value) -> str:

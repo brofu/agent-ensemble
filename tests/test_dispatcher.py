@@ -114,6 +114,7 @@ class Sandbox(Service):
             self.route("POST", "/v1/images/pin", "pin", self.pin),
             self.route("POST", "/v1/sandboxes", "create_box", self.create),
             self.route("GET", "/v1/sandboxes", "list_boxes", self.list),
+            self.route("GET", "/v1/groups", "list_groups", self.list_groups),
             self.route("DELETE", one, "delete_box", self.delete),
             self.route("PUT", one + "/grant", "put_box_grant", self.put_grant),
             self.route("DELETE", one + "/grant", "delete_box_grant", self.delete_grant),
@@ -147,6 +148,9 @@ class Sandbox(Service):
 
     async def list(self, request):
         return web.json_response(list(self.boxes.values()))
+
+    async def list_groups(self, request):
+        return web.json_response([])
 
     async def delete(self, request):
         self.boxes.pop(request.match_info["id"], None)
@@ -376,7 +380,7 @@ class World:
         self.server = TestServer(make_app(self.kernel, HUMAN, self.d))
         await self.server.start_server()
         self.url = str(self.server.make_url("")).rstrip("/")
-        config.harness_kernel_url = self.url
+        config.harness_kernel_url, config.harness_sandbox_url = self.url, config.sandbox_url
 
     async def shutdown(self):
         await self.server.close()

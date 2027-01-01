@@ -1,36 +1,38 @@
-"""验收程序配真沙箱服务和真沙箱容器，产物由测试直接写入。"""
+"""验收全程配真沙箱服务、真验收容器和真沙箱容器，内核只开验收接口，产物由测试直接写入。"""
 
 import asyncio
 import hashlib
 import io
+import json
 import secrets
-import subprocess
 import tarfile
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import aiohttp
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from agent_ensemble.kernel import verifier
+from agent_ensemble.kernel import verifier, verify_api
 from agent_ensemble.kernel.dispatcher import Config, Dispatcher
 from agent_ensemble.kernel.kernel import Kernel
 from agent_ensemble.kernel.profiles import PROFILES
 from agent_ensemble.kernel.states import State
 from agent_ensemble.sandbox.docker import DockerProvider
-from agent_ensemble.sandbox.server import make_app
+from agent_ensemble.sandbox.harness import DockerHarness
+from agent_ensemble.sandbox.server import SERVICE, make_app
 from sandbox_conformance import build_marked, remove_images
+from test_harness_container import docker, images, labelled, names  # noqa: F401  fixture
 
 pytestmark = pytest.mark.docker
 
 
-@pytest.fixture(scope="module", autouse=True)
-def image():
-    try:
-        subprocess.run(["docker", "image", "inspect", "ens-coding:dev"], capture_output=True, check=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("没有 ens-coding:dev")
+@pytest.fixture(autouse=True)
+def stack(names):
+    """本次测试独有的 harness 标签和内部网络；验收容器经网桥网关访问内核和沙箱服务。"""
+    global SCOPE, NETWORK
+    SCOPE, NETWORK = names
 
 
 class Mine(DockerProvider):
@@ -94,22 +96,34 @@ async def world(home):
     provider = Mine(f"check-{kernel.instance}-")
     admin = secrets.token_urlsafe(32)
     (home / "sandbox-admin-token").write_text(admin)
-    server = TestServer(make_app(provider, admin, home / "commands.jsonl"))
+    harness = DockerHarness(network=NETWORK, scope=SCOPE)
+    await harness.ensure_network()
+    gateway = json.loads(docker("network", "inspect", NETWORK))[0]["IPAM"]["Config"][0]["Gateway"]
+    server = TestServer(make_app(provider, admin, home / "commands.jsonl", harness), host=gateway)
     await server.start_server()
-    dispatcher = Dispatcher(kernel, Config(home, sandbox_url=str(server.make_url("")).rstrip("/"), interval=0.1))
+    url = str(server.make_url("")).rstrip("/")
+    dispatcher = Dispatcher(kernel, Config(home, sandbox_url=url, harness_sandbox_url=url, interval=0.1))
     dispatcher.session = aiohttp.ClientSession()  # 只用它调用服务，不启动调度
     checker = verifier.Verifier(dispatcher)
+    app = web.Application()
+    app[verify_api.VERIFIER] = checker
+    app.add_routes(verify_api.routes)
+    api = TestServer(app, host=gateway)
+    await api.start_server()
+    dispatcher.config.harness_kernel_url = str(api.make_url("")).rstrip("/")
     await checker.start()
     try:
         yield World(home, kernel, checker, provider)
         async with asyncio.timeout(60):
-            while checker.jobs or checker.destroying or await provider.list():
+            while checker.jobs or checker.destroying or await provider.list() or labelled(SCOPE):
                 await asyncio.sleep(0.1)
+        assert not checker.tokens and not server.app[SERVICE].groups and not server.app[SERVICE].ledger
     finally:
         await checker.stop()
         for box in await provider.list():
             await provider.destroy(box.id)
         await dispatcher.session.close()
+        await api.close()
         await server.close()
         kernel.store.close()
 
@@ -248,6 +262,34 @@ def test_hostile_commands_do_not_hang(tmp_path, monkeypatch):
             assert (state, results) == (State.FAILED, {"bomb": False, "ok": True}), evidence
             state, results, evidence = await w.verdict(broken)
             assert state == State.FAILED and "3 次" in evidence["kill"]["note"], evidence
+
+    asyncio.run(main())
+
+
+def test_the_verifier_container_is_locked_down_and_replaced_if_killed(tmp_path):
+    """验收途中强杀容器：换一个重新做完。容器里只有受限凭证，环境和启动参数里什么都没有。"""
+
+    async def main():
+        async with world(tmp_path) as w:
+            w.verifier.config.retry_base = 0.1
+            task = w.submit({"slow": "test -f out/a.txt && sleep 8"}, {}, {"out/a.txt": b"hi"})
+            async with asyncio.timeout(60):
+                while not (await w.provider.list() and labelled(SCOPE)):
+                    await asyncio.sleep(0.1)
+            (first,) = labelled(SCOPE)
+            seen = docker("inspect", first)
+            (info,) = json.loads(seen)
+            host = info["HostConfig"]
+            assert host["ReadonlyRootfs"] and info["Config"]["User"] == "1000:1000" and host["CapDrop"] == ["ALL"]
+            assert list(info["NetworkSettings"]["Networks"]) == [NETWORK] and not info["Mounts"]
+            assert json.loads(docker("network", "inspect", NETWORK))[0]["Internal"]
+            job, = w.verifier.tokens.values()
+            admin = (tmp_path / "sandbox-admin-token").read_text()
+            assert not any(secret in seen for secret in (job.token, job.sandbox_token, admin))
+            await asyncio.sleep(1)  # 让检查跑起来
+            docker("kill", first)
+            state, results, evidence = await w.verdict(task)
+            assert (state, results) == (State.DONE, {"slow": True}), evidence
 
     asyncio.run(main())
 

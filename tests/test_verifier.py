@@ -15,11 +15,13 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from agent_ensemble import cli
-from agent_ensemble.kernel import verifier
+from agent_ensemble.verifier import checks
+from agent_ensemble.verifier.run import execute
 from agent_ensemble.kernel.states import Reason, State
-from test_dispatcher import HUMAN, Sandbox, World, auth, idle_script, no_internal_errors, run  # noqa: F401
+from test_dispatcher import HUMAN, SUBMIT, Sandbox, World, auth, idle_script, no_internal_errors, run  # noqa: F401
 
 HUMAN_ITEM = {"id": "nice", "kind": "human", "description": "易读"}
 
@@ -33,7 +35,7 @@ def contract(*items, files=None):
 
 
 class Checking(Sandbox):
-    """假沙箱多两个接口。命令的行为由名字决定。"""
+    """假沙箱多了执行、放文件和验收组。命令的行为由名字决定；验收容器在本进程里跑真的 verifier。"""
 
     def __init__(self):
         super().__init__()
@@ -41,13 +43,90 @@ class Checking(Sandbox):
         self.commands: list[tuple[str, str, float]] = []
         self.behave: dict[str, list[str]] = {}  # 命令 -> 依次的行为，最后一个一直沿用
         self.release = asyncio.Event()
+        self.groups: dict[str, dict] = {}
+        self.verifiers: list[dict] = []  # 验收容器的运行包；packets 只放干活的
+        self.manual = False  # 验收容器起了但什么也不做，由测试代它发请求
+        self.before_verify = None
 
     def app(self):
         app = super().app()
-        one = "/v1/sandboxes/{id}"
-        app.add_routes([self.route("POST", one + "/exec", "exec", self.exec, admin=False),
-                        self.route("PUT", one + "/files", "put_files", self.put, admin=False)])
+        grant, member = "/v1/groups/{group}/grant", "/v1/groups/{group}/sandboxes"
+        one = member + "/{id}"
+        app.add_routes([
+            self.route("PUT", grant, "put_group", self.put_group),
+            self.route("DELETE", grant, "delete_group", self.delete_group),
+            self.route("POST", member, "create_box", self.group_create, admin=False),
+            self.route("GET", one, "box_alive", self.group_alive, admin=False),
+            self.route("DELETE", one, "delete_box", self.group_delete, admin=False),
+            self.route("POST", one + "/exec", "exec", self.exec, admin=False),
+            self.route("PUT", one + "/files", "put_files", self.put, admin=False),
+            # 干活的沙箱放带入的项目
+            self.route("PUT", "/v1/sandboxes/{id}/files", "put_files", self.put, admin=False)])
         return app
+
+    async def put_group(self, request):
+        self.groups[request.match_info["group"]] = await request.json()
+        return web.json_response({})
+
+    async def list_groups(self, request):
+        return web.json_response([{"name": name} for name in self.groups])
+
+    async def delete_group(self, request):
+        name = request.match_info["group"]
+        self.groups.pop(name, None)
+        for id, box in list(self.boxes.items()):
+            if box["run_id"].startswith(name + "."):
+                self.boxes.pop(id)
+                self.grants.pop(id, None)
+        return web.json_response({})
+
+    def member(self, request):
+        group = self.groups.get(request.match_info["group"])
+        return group if group and request.headers.get("Authorization") == f"Bearer {group['token']}" else None
+
+    async def group_create(self, request):
+        if not (group := self.member(request)):
+            return web.json_response({"error": "x", "kind": "unauthorized"}, status=401)
+        assert await request.json() == {}
+        if group["image"] in self.gone:
+            return self.no_image()
+        self.count += 1
+        id, run_id = f"sb-{self.count}", f"{request.match_info['group']}.{self.count}"
+        self.bodies.append({"run_id": run_id, **{k: group[k] for k in ("image", "resources", "egress")}})
+        self.boxes[id] = {"id": id, "run_id": run_id, "status": "running", "expires_at": group["expires_at"]}
+        self.grants[id] = group["token"]
+        return web.json_response({"id": id, "expires_at": group["expires_at"]})
+
+    async def group_alive(self, request):
+        if not self.member(request):
+            return web.json_response({"error": "x", "kind": "unauthorized"}, status=401)
+        return web.json_response({"alive": request.match_info["id"] in self.boxes})
+
+    async def group_delete(self, request):
+        if not self.member(request):
+            return web.json_response({"error": "x", "kind": "unauthorized"}, status=401)
+        return await self.delete(request)
+
+    async def start(self, request):
+        body = await request.json()
+        if "verify" not in body["packet"]:
+            return await super().start(request)
+        self.count += 1
+        id = f"h-{self.count}"
+        record = self.harnesses[id] = {"id": id, "run_id": body["run_id"], "status": "running",
+                                       "exit_code": None, "error": ""}
+        self.verifiers.append(body["packet"])
+
+        async def run():
+            if self.manual:
+                await asyncio.Event().wait()
+            if self.before_verify:
+                self.before_verify()
+            record.update(status="exited", exit_code=await execute(body["packet"]))
+
+        record["task"] = task = asyncio.create_task(run())
+        self.tasks.add(task)
+        return web.json_response({"id": id})
 
     def allowed(self, request):
         return request.headers.get("Authorization") == f"Bearer {self.grants.get(request.match_info['id'])}"
@@ -65,7 +144,7 @@ class Checking(Sandbox):
             return web.json_response({"error": "x", "kind": "unauthorized"}, status=401)
         body = await request.json()
         command, code, timed_out = body["cmd"][2], 0, False
-        if command != verifier.CLEAR:
+        if command != checks.CLEAR:
             self.commands.append((id, command, body["timeout"]))
             queue = self.behave.get(command, [command])
             how = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -107,7 +186,8 @@ class Checked(World):
         return self.server.app[VERIFIER]
 
     def clean(self):
-        return super().clean() and not self.verifier.jobs and not self.verifier.destroying
+        return super().clean() and not self.verifier.jobs and not self.verifier.destroying \
+            and not self.sb.groups and not self.verifier.tokens and not self.verifier.active
 
     async def until(self, condition, seconds=20):
         await super().until(condition, seconds)
@@ -300,6 +380,192 @@ def test_tampered_artifacts_are_a_platform_fault(tmp_path):
             path.unlink()
             await w.until(lambda: "读不到" in w.verifier.waiting_for(task))
             assert w.task(task)["state"] == State.ACCEPTING and not w.sb.commands
+
+    run(main())
+
+
+# ---- 验收容器和内核之间 ----
+
+
+async def send(w, path, token, method="POST", **kw):
+    async with aiohttp.ClientSession() as session:
+        async with session.request(method, w.url + path, headers=auth(token), **kw) as r:
+            return r.status, await r.read()
+
+
+def honest(packet):
+    """照运行包写一份全部通过的报告。"""
+    p = packet["verify"]
+    return {"contract_version": p["contract_version"], "artifacts": [a["sha256"] for a in p["artifacts"]],
+            "results": {i["id"]: True for i in p["items"]},
+            "evidence": {i["id"]: {"command": i["command"], "exit_code": 0, "timed_out": False, "duration_s": 0.1,
+                                   "stdout": "", "stderr": ""} for i in p["items"]}}
+
+
+def test_a_report_must_match_on_every_count(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            w.sb.manual = True
+            task = w.new(contract(program("pass", "a"), program("pass", "b"), HUMAN_ITEM))
+            await w.until(lambda: w.sb.verifiers)
+            (packet,) = w.sb.verifiers
+            p, token = packet["verify"], packet["verify"]["kernel"]["token"]
+            good = honest(packet)
+            assert good["artifacts"] and p["contract_version"] == w.task(task)["contract_version"]
+            assert p["items"] == [{"id": i, "command": "pass", "timeout": 600} for i in "ab"]
+            run_token = w.sb.packets[0]["kernel"]["token"]
+
+            def untouched():
+                t = w.task(task)
+                assert t["state"] == State.ACCEPTING
+                assert not [e for e in t["events"] if e["kind"] == "checked"]
+
+            # 伪造报告：干活 Run 的凭证、人的凭证、验收组凭证、瞎编的凭证
+            for wrong in (run_token, HUMAN, p["sandbox"]["token"], "x" * 43, ""):
+                for path, method in (("/v1/verify/report", "POST"), ("/v1/verify/progress", "POST"),
+                                     ("/v1/verify/artifact?index=0", "GET"), ("/v1/verify/input", "GET")):
+                    status, _ = await send(w, path, wrong, method, json=good)
+                    assert status == 401, (path, wrong)
+            # 验收凭证调不了别的接口
+            for method, path in (("POST", "/v1/run/submit"), ("POST", "/v1/run/ask"), ("POST", "/v1/run/fail"),
+                                 ("GET", "/v1/tasks"), ("POST", f"/v1/tasks/{task}/review"),
+                                 ("POST", f"/v1/tasks/{task}/cancel"), ("GET", "/v1/dashboard")):
+                status, _ = await send(w, path, token, method, json=SUBMIT)
+                assert status == 401, path
+            untouched()
+
+            bad_evidence = {**good["evidence"], "a": {"command": "pass", "exit_code": "0"}}
+
+            def claims(ok, **changed):  # a 的结果和证据对不上
+                return {**good, "results": {**good["results"], "a": ok},
+                        "evidence": {**good["evidence"], "a": {**good["evidence"]["a"], **changed}}}
+            note_only = {**good, "evidence": {**good["evidence"], "a": {"command": "pass", "note": "没执行"}}}
+            for bad in (
+                    {**good, "artifacts": []}, {**good, "artifacts": ["0" * 64]},
+                    {**good, "artifacts": good["artifacts"] * 2},
+                    {**good, "contract_version": p["contract_version"] + 1},
+                    {**good, "contract_version": str(p["contract_version"])},
+                    {**good, "results": {"a": True}},  # 少一项
+                    {**good, "results": {**good["results"], "nice": True}},  # 多一项（人工项）
+                    {**good, "results": {**good["results"], "z": True}},
+                    {**good, "results": {"a": True, "b": 1}}, {**good, "results": [True, True]},
+                    {**good, "evidence": {"a": good["evidence"]["a"]}}, {**good, "evidence": bad_evidence},
+                    claims(True, exit_code=1), claims(True, timed_out=True), claims(True, exit_code=None),
+                    claims(False), note_only,
+                    {**good, "extra": 1}, {"results": good["results"]}, [good]):
+                status, body = await send(w, "/v1/verify/report", token, json=bad)
+                assert status == 409, (bad, body)
+                untouched()
+            assert "验收报告被拒绝" in w.verifier.waiting_for(task)
+            for raw in (b"{", b'{"a": NaN}', json.dumps(good).replace('""', '"\\ud800"').encode()):
+                assert (await send(w, "/v1/verify/report", token, data=raw))[0] == 409, raw
+                untouched()
+            for bad in ({"broken": {"a": 3}}, {"broken": {"z": 1}}, {"done": {"z": [True, {}]}},
+                        {"done": {"a": [1, good["evidence"]["a"]]}}, {"done": {"a": [False, good["evidence"]["a"]]}}, {"state": "done"}, {"why": 1}):
+                assert (await send(w, "/v1/verify/progress", token, json=bad))[0] == 400, bad
+            for path in ("artifact?index=1", "artifact?index=-1", "artifact?index=../x", "artifact", "input"):
+                assert (await send(w, "/v1/verify/" + path, token, "GET"))[0] == 404, path
+            status, data = await send(w, "/v1/verify/artifact?index=0", token, "GET")
+            assert status == 200 and hashlib.sha256(data).hexdigest() == good["artifacts"][0]
+            untouched()
+
+            # 证据里的命令以契约为准
+            forged = {**good, "evidence": {**good["evidence"], "a": {**good["evidence"]["a"], "command": "rm"}}}
+            raw = json.dumps(forged).encode()
+            assert (await send(w, "/v1/verify/report", token, data=raw))[0] == 200
+            # 原样重交照样答应，换了内容不行，都不会记第二次
+            for _ in range(2):
+                assert (await send(w, "/v1/verify/report", token, data=raw))[0] == 200
+            assert (await send(w, "/v1/verify/report", token, json={**good, "results": {"a": False, "b": True}}))[0] == 409
+            (event,) = [e for e in w.task(task)["events"] if e["kind"] == "checked"]
+            assert event["data"]["results"] == {"a": True, "b": True}
+            assert event["data"]["evidence"]["a"]["command"] == "pass"
+            await w.until(w.clean)
+            assert (await send(w, "/v1/verify/report", token, data=raw))[0] == 200  # 容器收掉之后的重交
+            assert (await send(w, "/v1/verify/progress", token, json={}))[0] == 401
+            assert (await send(w, "/v1/verify/artifact?index=0", token, "GET"))[0] == 401
+
+    run(main())
+
+
+def test_a_report_for_a_cancelled_or_restarted_verification_is_refused(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            w.sb.manual = True
+            task = w.new(contract(program("pass")))
+            await w.until(lambda: w.sb.verifiers)
+            old = w.sb.verifiers[0]
+            await w.shutdown()
+            await w.boot()
+            await w.until(lambda: len(w.sb.verifiers) == 2)
+            status, _ = await send(w, "/v1/verify/report", old["verify"]["kernel"]["token"], json=honest(old))
+            assert status == 401
+            assert old["verify"]["sandbox"]["group"] not in w.sb.groups
+            new = w.sb.verifiers[1]
+            w.kernel.cancel(task)
+            await w.until(w.clean)
+            status, _ = await send(w, "/v1/verify/report", new["verify"]["kernel"]["token"], json=honest(new))
+            assert status == 401 and w.task(task)["state"] == State.CANCELLED
+
+    run(main())
+
+
+def test_a_killed_verifier_is_replaced_and_keeps_finished_items(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            w.sb.behave["slow"] = ["hang", "pass"]
+            task = w.new(contract(program("pass", "a"), program("slow", "b")))
+            await w.until(lambda: len(w.sb.commands) == 2)
+            (record,) = [h for h in w.sb.harnesses.values() if h["run_id"].startswith("check-")]
+            record["task"].cancel()
+            record.update(status="exited", exit_code=137)
+            await w.state(task, State.DONE)
+            w.sb.release.set()
+            await w.until(w.clean)
+            assert len(w.sb.verifiers) == 2 and [c for _, c, _ in w.sb.commands] == ["pass", "slow", "slow"]
+
+    run(main())
+
+
+def test_broken_counts_survive_a_new_verifier(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            # 弄坏两次之后平台出故障、换了容器，第三次弄坏就判不通过
+            w.sb.behave["boom"] = ["break"]
+            original = w.sb.group_create
+            calls = []
+
+            async def create(request):
+                calls.append(1)
+                if len(calls) == 3:
+                    return web.json_response({"error": "x", "kind": "platform_error"}, status=502)
+                return await original(request)
+
+            w.sb.group_create = create
+            await w.shutdown()  # 换掉路由上的处理函数要重建假服务
+            await w.sb_server.close()
+            w.sb_server = TestServer(w.sb.app())
+            await w.sb_server.start_server()
+            await w.boot()
+            task = w.new(contract(program("boom")), max_attempts=1)
+            await w.state(task, State.FAILED)
+            await w.until(w.clean)
+            assert len(w.sb.commands) == 3 and len(w.sb.verifiers) == 2
+            assert w.sb.verifiers[1]["verify"]["broken"] == {"p": 2}
+
+    run(main())
+
+
+def test_an_artifact_changed_after_the_kernel_checked_it(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            path = tmp_path / "artifacts" / "run-1" / "001.tar"
+            w.sb.before_verify = lambda: path.write_bytes(b"changed")
+            task = w.new(contract(program("needs-artifact")))
+            await w.until(lambda: "001.tar 与交付记录不一致" in w.verifier.waiting_for(task))
+            assert w.task(task)["state"] == State.ACCEPTING and not w.sb.commands
+            w.kernel.cancel(task)
+            await w.until(w.clean)
 
     run(main())
 

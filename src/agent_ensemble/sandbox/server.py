@@ -1,4 +1,8 @@
-"""沙箱服务的 HTTP 接口。管理凭证给内核，Run 凭证给 harness，两者不能互换。"""
+"""沙箱服务的 HTTP 接口。管理凭证给内核，Run 凭证给 harness，验收组凭证给 verifier，三者不能互换。
+
+验收组：内核登记组名、固定的镜像、规格、网络和数量上限。持组凭证只能在组里建沙箱、放文件、执行、
+销毁和查询存活。回收或到期时组里的沙箱全部销毁。
+"""
 
 from __future__ import annotations
 
@@ -10,9 +14,11 @@ import hmac
 import json
 import logging
 import os
+import re
+import secrets
 import shlex
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +43,9 @@ MAX_INFLIGHT = 16  # 每个沙箱同时处理的 Run 请求数
 MAX_SKIPPED_HEADER = 4000
 MAX_HARNESS_BODY = 8 * 1024 * 1024  # 运行包里有 check_files，转义后会变大
 CLEAN_INTERVAL = 30
+GROUP_ID = re.compile(r"check-[A-Za-z0-9_-]{1,40}")  # 组里沙箱的 run_id 是 组名.后缀，组名里不能有点
+GROUP_SANDBOX_LIFETIME = 3600
+MAX_GROUP_LIVE, MAX_GROUP_TOTAL = 64, 100_000
 ERRORS = ((Conflict, 409, "conflict"), (SandboxNotFound, 404, "sandbox_not_found"),
           (ImageNotFound, 422, "image_not_found"), (Unsupported, 422, "unsupported"),
           (ResourceExceeded, 413, "resource_exceeded"), (PlatformError, 502, "platform_error"),
@@ -48,6 +57,22 @@ class Grant:
     digest: bytes
     expires_at: float
     run_id: str
+
+
+@dataclass(eq=False)
+class Group:
+    name: str
+    digest: bytes
+    expires_at: float
+    image: str
+    resources: Resources
+    egress: list[str]
+    max_live: int
+    max_total: int
+    total: int = 0  # 累计要过几个沙箱
+    pending: int = 0  # 正在创建
+    boxes: dict[str, str] = field(default_factory=dict)  # 组建出的沙箱 -> 它的 run_id，销毁后也留着
+    dead: set[str] = field(default_factory=set)
 
 
 def _skipped_header(skipped: list[str]) -> str:
@@ -75,6 +100,12 @@ class Service:
         self.inflight: dict[str, set[asyncio.Task]] = {}
         self.file_locks: dict[str, asyncio.Lock] = {}
         self.destroyed: set[str] = set()
+        self.groups: dict[str, Group] = {}  # 凭证还有效的组
+        # 登记过、沙箱还没确认清干净的组和到期时间。落盘：重启后凭证没了，靠它找出要销毁的沙箱
+        self.ledger_path = log_path.with_name("groups.json")
+        self.ledger: dict[str, float] = self._load_ledger()
+        self.previous = set(self.ledger)  # 上个进程登记的组。它发出的创建可能迟到，记到过期为止
+        self.creating: dict[str, set[asyncio.Task]] = {}  # 组名 -> 正在创建
 
     # ---- 凭证 ----
 
@@ -92,6 +123,54 @@ class Service:
         self.revoke(id)
         await self.provider.destroy(id)
         self.file_locks.pop(id, None)
+        for group in self.groups.values():
+            if id in group.boxes:
+                group.dead.add(id)
+
+    # ---- 验收组 ----
+
+    def _load_ledger(self) -> dict[str, float]:
+        try:
+            found = json.loads(self.ledger_path.read_text())
+            return {str(k): float(v) for k, v in found.items() if GROUP_ID.fullmatch(k)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, AttributeError):
+            log.exception("读不了验收组记录，遗留的沙箱只能等到期清理")
+            return {}
+
+    def _save_ledger(self, ledger: dict[str, float]) -> None:
+        temporary = self.ledger_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(ledger))
+        temporary.replace(self.ledger_path)
+        self.ledger = ledger
+
+    def group_current(self, group: Group) -> bool:
+        return self.groups.get(group.name) is group and time.time() < group.expires_at
+
+    def revoke_group(self, name: str) -> None:
+        """凭证立即失效，中止正在执行的请求。沙箱由 purge_group 销毁。"""
+        if group := self.groups.pop(name, None):
+            for id in (f"group:{name}", *group.boxes):
+                for task in self.inflight.get(id, ()):
+                    task.cancel()
+
+    async def purge_group(self, name: str) -> None:
+        """销毁已回收的组里的全部沙箱，确认干净后不再记。"""
+        if creating := self.creating.get(name):
+            await asyncio.wait(set(creating))  # 建到一半的等它建完才找得到
+        failed = None
+        for info in await self.provider.list():
+            if info.run_id.startswith(name + "."):
+                try:
+                    await self.destroy(info.id)
+                except SandboxError as e:
+                    failed = e
+        if failed:
+            raise failed
+        late = name in self.previous and time.time() < self.ledger.get(name, 0)
+        if name in self.ledger and not self.creating.get(name) and not late:
+            self._save_ledger({k: v for k, v in self.ledger.items() if k != name})
 
     def admin_only(self, handler):
         async def wrapped(request: web.Request) -> web.StreamResponse:
@@ -101,7 +180,6 @@ class Service:
         return wrapped
 
     def run_only(self, handler):
-        """在单独的任务里处理请求，回收凭证或到期时可以中止。"""
         async def wrapped(request: web.Request) -> web.StreamResponse:
             id = request.match_info["id"]
             grant = self.grants.get(id)
@@ -110,34 +188,65 @@ class Service:
                                        grant.digest if grant else bytes(32))
             if grant is None or not same or not self.current(id, grant):
                 return _unauthorized()
-            tasks = self.inflight.setdefault(id, set())
-            if len(tasks) >= MAX_INFLIGHT:
-                return _error(409, "busy", "该沙箱的并发请求过多")
-            task = asyncio.create_task(handler(request, id, grant))
-            tasks.add(task)
-            try:
-                await asyncio.wait({task}, timeout=max(0, grant.expires_at - time.time()))
-            finally:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.wait({task})
-                tasks.discard(task)
-                if not tasks and self.inflight.get(id) is tasks:
-                    del self.inflight[id]
-            sent = getattr(task, "response", None)
-            if sent is not None:  # 响应已开始发送，不能再换成别的
-                if not task.cancelled():
-                    task.exception()
-                return sent
-            if task.cancelled() or not self.current(id, grant):
-                if not task.cancelled():
-                    task.exception()
-                return _unauthorized()
-            try:
-                return task.result()
-            except SandboxNotFound as e:  # 404 只用于管理接口
-                return _error(409, "sandbox_not_found", str(e))
+            return await self._bounded(request, id, grant.expires_at, lambda: self.current(id, grant),
+                                       lambda: handler(request, id, grant))
         return wrapped
+
+    def _group(self, request: web.Request) -> Group | None:
+        group = self.groups.get(request.match_info["group"])
+        same = hmac.compare_digest(hashlib.sha256(_bearer(request)).digest(),
+                                   group.digest if group else bytes(32))
+        return group if group is not None and same and self.group_current(group) else None
+
+    def group_only(self, handler):
+        """验收组凭证。路径里的沙箱必须是这个组建的，别的一律当作凭证无效。"""
+        async def wrapped(request: web.Request) -> web.StreamResponse:
+            if (group := self._group(request)) is None:
+                return _unauthorized()
+            id = request.match_info.get("id")
+            if id is not None and id not in group.boxes:
+                return _unauthorized()
+            return await handler(request, group)
+        return wrapped
+
+    def group_work(self, handler):
+        """组里沙箱上的执行和放文件，和 Run 的请求一样受并发、回收和到期控制。"""
+        async def wrapped(request: web.Request, group: Group) -> web.StreamResponse:
+            id = request.match_info["id"]
+            grant = Grant(group.digest, group.expires_at, group.boxes[id])
+            return await self._bounded(request, id, group.expires_at, lambda: self.group_current(group),
+                                       lambda: handler(request, id, grant))
+        return self.group_only(wrapped)
+
+    async def _bounded(self, request: web.Request, key: str, expires_at: float, current, work):
+        """在单独的任务里处理请求，回收凭证或到期时可以中止。"""
+        tasks = self.inflight.setdefault(key, set())
+        if len(tasks) >= MAX_INFLIGHT:
+            return _error(409, "busy", "该沙箱的并发请求过多")
+        task = asyncio.create_task(work())
+        tasks.add(task)
+        try:
+            await asyncio.wait({task}, timeout=max(0, expires_at - time.time()))
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task})
+            tasks.discard(task)
+            if not tasks and self.inflight.get(key) is tasks:
+                del self.inflight[key]
+        sent = getattr(task, "response", None)
+        if sent is not None:  # 响应已开始发送，不能再换成别的
+            if not task.cancelled():
+                task.exception()
+            return sent
+        if task.cancelled() or not current():
+            if not task.cancelled():
+                task.exception()
+            return _unauthorized()
+        try:
+            return task.result()
+        except SandboxNotFound as e:  # 404 只用于管理接口
+            return _error(409, "sandbox_not_found", str(e))
 
     # ---- 管理接口 ----
 
@@ -201,6 +310,40 @@ class Service:
         self.revoke(request.match_info["id"])
         return web.json_response({})
 
+    async def put_group(self, request: web.Request) -> web.Response:
+        name = request.match_info["group"]
+        body = await _json(request, {"token", "expires_at", "image", "resources", "egress",
+                                     "max_live", "max_total"})
+        digest, expires = parse_grant(body, self.admin)
+        if not GROUP_ID.fullmatch(name):
+            raise ValueError("组名须为 check- 开头的字母、数字、下划线和连字符")
+        if not time.time() < expires <= time.time() + 31536000:
+            raise ValueError("过期时间须在当前时间之后，且不超过一年")
+        names = {"cpus", "memory_mb", "disk_mb", "pids"}
+        resources, live, total = body["resources"], body["max_live"], body["max_total"]
+        if not isinstance(resources, dict) or set(resources) != names:
+            raise ValueError(f"resources 需要字段 {sorted(names)}")
+        if type(live) is not int or type(total) is not int \
+                or not 0 < live <= MAX_GROUP_LIVE or not 0 < total <= MAX_GROUP_TOTAL:
+            raise ValueError("max_live、max_total 须为范围内的正整数")
+        spec = SandboxSpec(name, body["image"], Resources(**resources), body["egress"])  # 借它校验
+        if name in self.ledger:
+            raise Conflict("这个组名已经用过")
+        self._save_ledger({**self.ledger, name: float(expires)})  # 先记下，记不下就不发凭证
+        self.groups[name] = Group(name, digest, float(expires), spec.image, spec.resources,
+                                  list(spec.egress), live, total)
+        return web.json_response({})
+
+    async def delete_group(self, request: web.Request) -> web.Response:
+        name = request.match_info["group"]
+        self.revoke_group(name)
+        if name in self.ledger:
+            await self.purge_group(name)
+        return web.json_response({})
+
+    async def list_groups(self, request: web.Request) -> web.Response:
+        return web.json_response([{"name": g.name, "expires_at": g.expires_at} for g in self.groups.values()])
+
     async def create_harness(self, request: web.Request) -> web.Response:
         try:
             body = json.loads(await _read(request, MAX_HARNESS_BODY))
@@ -215,7 +358,8 @@ class Service:
             raise ValueError("packet 必须是对象")
         if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or not 0 < lifetime <= 31536000:
             raise ValueError("max_lifetime_s 必须大于 0 且不超过一年")
-        if self.oauth_file:  # 订阅模式：凭证只经这里进 harness 的标准输入，内核拿不到
+        # 验收容器（运行包有 verify）不调用模型，什么模型凭证都不给
+        if self.oauth_file and "verify" not in packet:  # 订阅模式：凭证只经这里进 harness 的标准输入，内核拿不到
             try:
                 token = self.oauth_file.read_text().strip()
             except OSError:
@@ -307,6 +451,64 @@ class Service:
                 raise
             return response
 
+    # ---- 验收组接口 ----
+
+    async def group_create(self, request: web.Request, group: Group) -> web.StreamResponse:
+        await _json(request, set())  # 镜像、规格和网络一律用登记的
+
+        async def build() -> web.Response:
+            # 读请求体之后到计数之间没有 await，并发请求不会一起越过上限
+            if not self.group_current(group):
+                return _unauthorized()
+            if len(group.boxes) - len(group.dead) + group.pending >= group.max_live:
+                return _error(409, "limit_exceeded", f"验收组同时最多 {group.max_live} 个沙箱")
+            if group.total >= group.max_total:
+                return _error(409, "limit_exceeded", f"验收组累计最多 {group.max_total} 个沙箱")
+            group.total += 1
+            group.pending += 1
+            # 单独的任务：请求被中止或组被回收时照样建完，建完发现组没了就销毁
+            task = asyncio.create_task(self._group_build(group))
+            creating = self.creating.setdefault(group.name, set())
+            creating.add(task)
+
+            def finished(done: asyncio.Task) -> None:
+                creating.discard(done)
+                if not creating and self.creating.get(group.name) is creating:
+                    del self.creating[group.name]
+                done.cancelled() or done.exception()
+
+            task.add_done_callback(finished)
+            return web.json_response(await asyncio.shield(task))
+
+        return await self._bounded(request, f"group:{group.name}", group.expires_at,
+                                   lambda: self.group_current(group), build)
+
+    async def _group_build(self, group: Group) -> dict:
+        run_id = f"{group.name}.{secrets.token_hex(4)}"
+        lifetime = max(1, min(GROUP_SANDBOX_LIFETIME, group.expires_at - time.time()))
+        try:
+            id = await self.provider.create(SandboxSpec(
+                run_id, group.image, group.resources, group.egress, max_lifetime=timedelta(seconds=lifetime)))
+        finally:
+            group.pending -= 1
+        group.boxes[id] = run_id  # 和上一行之间没有 await，数量不会重复算
+        if not self.group_current(group):
+            await self.destroy(id)
+            raise SandboxNotFound("验收组已经回收")
+        return {"id": id, "expires_at": (await self._find(id)).expires_at}
+
+    async def group_alive(self, request: web.Request, group: Group) -> web.Response:
+        id = request.match_info["id"]
+        alive = id not in group.dead and any(
+            i.id == id and i.status == "running" for i in await self.provider.list())
+        return web.json_response({"alive": alive})
+
+    async def group_delete(self, request: web.Request, group: Group) -> web.Response:
+        id = request.match_info["id"]
+        if id not in group.dead:
+            await self.destroy(id)
+        return web.json_response({})
+
     # ---- 清理 ----
 
     async def clean_harnesses(self) -> None:
@@ -317,9 +519,20 @@ class Service:
         except Exception:
             log.exception("清理到期 harness 失败")
 
+    async def clean_groups(self) -> None:
+        for name, group in list(self.groups.items()):
+            if group.expires_at <= time.time():
+                self.revoke_group(name)
+        for name in [n for n in self.ledger if n not in self.groups]:
+            try:
+                await self.purge_group(name)
+            except Exception:
+                log.exception("清理验收组 %s 失败", name)
+
     async def clean(self) -> None:
         if self.harness:
             await self.clean_harnesses()
+        await self.clean_groups()
         try:
             expired = [i.id for i in await self.provider.list() if i.expires_at <= time.time()]
         except Exception:
@@ -382,6 +595,7 @@ def make_app(provider: SandboxProvider, admin_token: str, log_path: Path,
     app = web.Application(middlewares=[errors])
     app[SERVICE] = s
     one = "/v1/sandboxes/{id}"
+    member = "/v1/groups/{group}/sandboxes"
     app.add_routes([
         web.post("/v1/images/pin", s.admin_only(s.pin)),
         web.post("/v1/sandboxes", s.admin_only(s.create)),
@@ -391,6 +605,14 @@ def make_app(provider: SandboxProvider, admin_token: str, log_path: Path,
         web.post(one + "/resume", s.admin_only(s.resume)),
         web.put(one + "/grant", s.admin_only(s.put_grant)),
         web.delete(one + "/grant", s.admin_only(s.delete_grant)),
+        web.get("/v1/groups", s.admin_only(s.list_groups)),
+        web.put("/v1/groups/{group}/grant", s.admin_only(s.put_group)),
+        web.delete("/v1/groups/{group}/grant", s.admin_only(s.delete_group)),
+        web.post(member, s.group_only(s.group_create)),
+        web.get(member + "/{id}", s.group_only(s.group_alive)),
+        web.delete(member + "/{id}", s.group_only(s.group_delete)),
+        web.post(member + "/{id}/exec", s.group_work(s.exec)),
+        web.put(member + "/{id}/files", s.group_work(s.put_files)),
         web.post(one + "/exec", s.run_only(s.exec)),
         web.put(one + "/files", s.run_only(s.put_files)),
         web.get(one + "/files", s.run_only(s.get_files)),

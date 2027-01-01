@@ -1,29 +1,22 @@
-"""验收程序：每个程序项在一个全新的沙箱里执行（design.md 8）。和调度器一起在内核进程里运行。
+"""验收的发起方：起验收组和 verifier 容器，盯着它，平台故障时重试，用完回收。和调度器一起在内核进程里运行。
 
-结果只经内核记录。平台故障不算不通过：任务留在待验收，退避后重试。
+检查在容器里执行（agent_ensemble.verifier），结果经 verify_api 核对后才记录。
+平台故障不算不通过：任务留在待验收，退避后重试。
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import contextlib
 import hashlib
-import io
 import json
 import logging
-import posixpath
 import secrets
-import tarfile
 import time
-from collections.abc import AsyncIterator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-import aiohttp
-
-from ..sandbox.provider import WORKSPACE
-from .dispatcher import Dispatcher, ServiceError
+from ..verifier.checks import MAX_BROKEN, MAX_PROBE, PROBE_RUNS
+from .dispatcher import MAX_LIFETIME, Dispatcher, ServiceError
 from .kernel import Conflict
 from .profiles import PROFILES
 from .states import IllegalTransition
@@ -31,52 +24,48 @@ from .states import IllegalTransition
 log = logging.getLogger(__name__)
 
 MAX_VERIFY = 2  # 同时验收的任务数
-MAX_PROBE = 4
-MAX_BROKEN = 3  # 同一项累计弄坏这么多次沙箱才算不通过
 COMMAND_TIMEOUT = 600
 PROBE_TIMEOUT = 60
-PROBE_RUNS = 2  # 批准前每项试跑几次，挑出时好时坏的
-LIFETIME = 3600
-SWEEP = 30  # 清理无主验收沙箱的间隔（秒）
-TAIL = 4000
-
-# 腾出检查文件的位置。路径上的链接和同名的文件、目录都是产物带来的，删掉；
-# __pycache__ 一并删掉，免得伪造的字节码顶替检查文件
-CLEAR = r"""
-cd /workspace || exit 1
-clean() { if [ -e "$1" ] || [ -L "$1" ]; then chmod -R u+rwx -- "$1" 2>/dev/null; rm -rf -- "$1" || exit 1; fi; }
-for p in "$@"; do
-  d=. rest=$p
-  clean ./__pycache__
-  while [[ $rest == */* ]]; do
-    d=$d/${rest%%/*} rest=${rest#*/}
-    if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then rm -f -- "$d" || exit 1; fi
-    if [ -d "$d" ]; then chmod u+rwx -- "$d" || exit 1; else mkdir -- "$d" || exit 1; fi
-    clean "$d/__pycache__"
-  done
-  clean "$d/$rest"
-done
-"""
-
-
-class Broke(Exception):
-    """命令开始执行后沙箱坏掉或消失。"""
-
-
-class Unplaceable(Exception):
-    """产物或检查文件放不进沙箱，重试也一样。"""
+SWEEP = 30  # 清理无主验收组、容器和沙箱的间隔（秒）
+OVERHEAD = 300  # 容器时长里每次检查在命令超时之外留的余量
+MAX_CARRIED = 2 << 20  # 运行包里最多带这么多已做完项的证据，超过的重做（整个运行包有大小上限）
+MAX_ACCEPTED = 1000  # 记住多少份已收下的报告，好回答重复提交
 
 
 @dataclass
 class Progress:
     """一次 Run 的验收进度。只在内存里，内核重启后重新验收。"""
 
-    results: dict[str, bool] = field(default_factory=dict)
-    evidence: dict[str, dict] = field(default_factory=dict)
+    done: dict[str, list] = field(default_factory=dict)  # 验收项 -> [是否通过, 证据]
     broken: dict[str, int] = field(default_factory=dict)
     retry_at: float = 0
     delay: float = 0
     why: str = ""
+
+
+@dataclass(eq=False)
+class Job:
+    """一个 verifier 容器。它的凭证只在内存里，容器收尾或内核重启后失效。"""
+
+    mode: str  # check / probe
+    name: str  # 容器和验收组的 run_id
+    contract: dict[str, Any]
+    progress: Progress
+    task_id: int = 0
+    run_id: int = 0
+    base: bytes | None = None  # 试跑带入的原项目
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    sandbox_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    why: str = ""  # 这个容器说的出错原因和类别
+    kind: str = ""
+    report: asyncio.Future = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+    @property
+    def digest(self) -> bytes:
+        return hashlib.sha256(self.token.encode()).digest()
+
+    def programs(self) -> list[dict]:
+        return [i for i in self.contract["acceptance"] if i["kind"] == "program"]
 
 
 def template_env(profile: str) -> dict[str, Any]:
@@ -86,27 +75,14 @@ def template_env(profile: str) -> dict[str, Any]:
             "resources": asdict(t.resources), "timeout": COMMAND_TIMEOUT}
 
 
-def _tail(data: str) -> str:
-    return base64.b64decode(data)[-4 * TAIL:].decode("utf-8", "replace")[-TAIL:]
-
-
-def _tar(files: dict[str, str]) -> bytes:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        for path, text in files.items():
-            data = text.encode()
-            info = tarfile.TarInfo(path)
-            info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
-            tar.addfile(info, io.BytesIO(data))
-    return out.getvalue()
-
-
 class Verifier:
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.d, self.kernel, self.config = dispatcher, dispatcher.kernel, dispatcher.config
         self.jobs: dict[int, asyncio.Task] = {}  # run_id -> 正在验收
         self.progress: dict[int, Progress] = {}
-        self.active: set[str] = set()  # 正在用的沙箱的 run_id，清理时跳过
+        self.tokens: dict[bytes, Job] = {}  # 正在进行的验收：凭证哈希 -> 验收
+        self.accepted: dict[bytes, bytes] = {}  # 凭证哈希 -> 已收下的报告的哈希
+        self.active: set[str] = set()  # 正在用的验收组名，清理时跳过
         self.probes: set[asyncio.Task] = set()
         self.destroying: set[asyncio.Task] = set()
         self.loop_task: asyncio.Task | None = None
@@ -125,7 +101,7 @@ class Verifier:
             for task in pending:
                 task.cancel()
             if pending:
-                log.warning("停止时还有 %d 个验收沙箱没清掉，下次启动时继续", len(pending))
+                log.warning("停止时还有 %d 个验收容器没清掉，下次启动时继续", len(pending))
                 await asyncio.wait(pending)
 
     def waiting_for(self, task_id: int) -> str:
@@ -147,10 +123,10 @@ class Verifier:
                     await self._sweep()
                     sweep_at = time.monotonic() + SWEEP
                 except ServiceError as e:
-                    log.warning("清理验收沙箱失败，稍后重试：%s", e)
+                    log.warning("清理验收遗留失败，稍后重试：%s", e)
                     sweep_at = time.monotonic() + self.config.retry_base
                 except Exception:
-                    log.exception("清理验收沙箱出错")
+                    log.exception("清理验收遗留出错")
                     sweep_at = time.monotonic() + SWEEP
             try:
                 self._tick()
@@ -174,16 +150,24 @@ class Verifier:
                 job.add_done_callback(lambda _, run_id=run_id: self.jobs.pop(run_id, None))
 
     async def _sweep(self) -> None:
-        """清掉本实例遗留的验收沙箱（内核重启、创建请求超时）。"""
+        """清掉本实例遗留的验收组、容器和沙箱（内核重启、创建请求超时）。"""
         try:
             self.d.admin("sandbox")
         except ServiceError:
             return  # 没有凭证就什么也没建过
         prefix = f"check-{self.kernel.instance}-"
-        for box in await self.d.call("sandbox", "GET", "/v1/sandboxes"):
-            name = str(box.get("run_id", ""))
-            if name.startswith(prefix) and name not in self.active:
-                await self._delete(box["id"])
+
+        def orphan(value: Any) -> bool:
+            name = str(value).split(".")[0]  # 组里沙箱的 run_id 是 组名.后缀
+            return name.startswith(prefix) and name not in self.active
+
+        for group in await self.d.call("sandbox", "GET", "/v1/groups"):
+            if orphan(group.get("name", "")):
+                await self._delete(f"/v1/groups/{group['name']}/grant")
+        for kind in ("harnesses", "sandboxes"):
+            for item in await self.d.call("sandbox", "GET", f"/v1/{kind}"):
+                if orphan(item.get("run_id", "")):
+                    await self._delete(f"/v1/{kind}/{item['id']}")
 
     # ---- 验收和试跑 ----
 
@@ -194,27 +178,13 @@ class Verifier:
             contract = task["contract"]
             env = task["check_env"] or template_env(task["profile"])
             delivery = next(r["delivery"] for r in task["runs"] if r["id"] == run_id)
-            artifacts = delivery.get("artifacts", [])
-            for artifact in artifacts:  # 没有程序项也要核对，人看到的产物得是交付的那份
+            for artifact in delivery.get("artifacts", []):  # 没有程序项也要核对，人看到的产物得是交付的那份
                 await asyncio.to_thread(self._artifact, run_id, artifact)
-            for item in contract["acceptance"]:
-                id = item["id"]
-                if item["kind"] != "program" or id in progress.results:
-                    continue
-                try:
-                    ok, evidence = await self._check(
-                        env, str(run_id), contract, item, env["timeout"], run_id, artifacts)
-                except Unplaceable as e:
-                    ok, evidence = False, {"command": item["command"], "note": str(e)}
-                except Broke as e:
-                    progress.broken[id] = count = progress.broken.get(id, 0) + 1
-                    if count < MAX_BROKEN:
-                        raise ServiceError(f"验收项 {id} 执行中沙箱坏了（第 {count} 次）") from None
-                    ok, evidence = False, {"command": item["command"],
-                                           "note": f"执行中沙箱 {count} 次坏掉或消失：{e}"}
-                progress.results[id], progress.evidence[id] = ok, evidence
-                progress.delay, progress.why = 0, ""
-            self.kernel.record_checks(run_id, progress.results, progress.evidence)
+            job = Job("check", self._name(run_id), contract, progress, task_id, run_id)
+            if job.programs():
+                await self._run(job, env)  # 结果在收到报告时记录
+            else:
+                self.kernel.record_checks(run_id, {}, {})
             self.d.wake.set()
         except (Conflict, IllegalTransition):
             pass  # 任务已经不在待验收
@@ -247,115 +217,135 @@ class Verifier:
         沙箱里只有检查文件，带入项目的任务（base）还有原项目。runs 按项记下每次的结果和证据，
         沙箱一直坏的那次没有记录。
         """
-        items = [i for i in contract["acceptance"] if i["kind"] == "program"]
-        limit = asyncio.Semaphore(MAX_PROBE)
-
-        async def one(item: dict[str, str]) -> tuple[bool, dict] | None:
-            async with limit:
-                for _ in range(MAX_BROKEN):
-                    with contextlib.suppress(Broke):
-                        # 回归项跑的是原有的检查，给足验收时的时间
-                        timeout = env["timeout"] if item.get("regression") else min(PROBE_TIMEOUT, env["timeout"])
-                        try:
-                            return await self._check(env, "probe", contract, item, timeout, base=base)
-                        except Unplaceable as e:
-                            raise ServiceError(str(e)) from None
-                return None
-
-        tasks = [asyncio.create_task(one(i)) for i in items for _ in range(PROBE_RUNS)]
-        self.probes.update(tasks)
+        job = Job("probe", self._name("probe"), contract, Progress(), base=base)
+        if not job.programs():
+            return []
+        task = asyncio.create_task(self._run(job, env))
+        self.probes.add(task)
         try:
-            results = await asyncio.gather(*tasks)
+            found = (await task)["runs"]
         finally:
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.wait(tasks)
-            self.probes.difference_update(tasks)
-        passed = []
-        for n, item in enumerate(items):
-            done = [r for r in results[n * PROBE_RUNS:(n + 1) * PROBE_RUNS] if r is not None]
-            if runs is not None:
-                runs[item["id"]] = done
-            if any(ok for ok, _ in done):
-                passed.append(item["id"])
-        return passed
+            task.cancel()
+            await asyncio.wait({task})
+            self.probes.discard(task)
+        if runs is not None:
+            runs.update(found)
+        return [id for id, done in found.items() if any(ok for ok, _ in done)]
 
-    async def _check(self, env: dict[str, Any], label: str, contract: dict[str, Any], item: dict[str, str],
-                     timeout: float, run_id: int = 0, artifacts: Sequence[dict] = (),
-                     base: bytes | None = None) -> tuple[bool, dict]:
-        """在全新的沙箱里放好产物和检查文件，执行一项。返回是否通过和证据。"""
-        files = contract.get("check_files", {})
-        async with self._sandbox(env, label) as (id, token):
-            if base is not None:
-                await self._put(id, token, WORKSPACE, base)
-            for artifact in artifacts:
-                data = await asyncio.to_thread(self._artifact, run_id, artifact)
-                path = artifact["path"] if artifact.get("dir") else posixpath.dirname(artifact["path"])
-                await self._put(id, token, path, data)
-            if files:
-                try:
-                    cleared = await self._exec(id, token, ["bash", "-c", CLEAR, "sh", *files], 60)
-                except Broke as e:  # 还没开始执行检查命令
-                    raise ServiceError(f"放检查文件时沙箱坏了：{e}") from None
-                if cleared["exit_code"] != 0:
-                    raise Unplaceable("产物占住了检查文件的位置，清不掉：" + _tail(cleared["stderr"]))
-                await self._put(id, token, WORKSPACE, _tar(files))
-            r = await self._exec(id, token, ["bash", "-c", item["command"]], timeout)
-        evidence = {"command": item["command"], "exit_code": r["exit_code"], "timed_out": r["timed_out"],
-                    "duration_s": round(r["duration_s"], 3),
-                    "stdout": _tail(r["stdout"]), "stderr": _tail(r["stderr"])}
-        if r["truncated"]:
-            evidence["note"] = "输出超过上限，保留的末尾不是真正的末尾"
-        return r["exit_code"] == 0 and not r["timed_out"], evidence
-
-    def _artifact(self, run_id: int, artifact: dict[str, Any]) -> bytes:
-        """读出产物归档并与交付记录核对。"""
+    def _artifact(self, run_id: int, artifact: dict[str, Any]) -> None:
+        """核对产物归档和交付记录。"""
         try:
-            data = (self.config.home / "artifacts" / f"run-{run_id}" / artifact["file"]).read_bytes()
+            with open(self.config.home / "artifacts" / f"run-{run_id}" / artifact["file"], "rb") as f:
+                sha256 = hashlib.file_digest(f, "sha256").hexdigest()
         except OSError:
             raise ServiceError(f"读不到产物文件 {artifact['file']}") from None
-        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+        if sha256 != artifact["sha256"]:
             raise ServiceError(f"产物文件 {artifact['file']} 与交付记录不一致")
-        return data
 
-    # ---- 沙箱服务 ----
+    # ---- verifier 容器 ----
 
-    @contextlib.asynccontextmanager
-    async def _sandbox(self, env: dict[str, Any], label: str) -> AsyncIterator[tuple[str, str]]:
-        name = f"check-{self.kernel.instance}-{label}-{secrets.token_hex(6)}"
-        self.active.add(name)
-        create = asyncio.create_task(self.d.call(
-            "sandbox", "POST", "/v1/sandboxes", timeout=self.config.create_timeout, body={
-                "run_id": name, "image": env["image"], "resources": env["resources"],
-                "egress": env["egress"], "max_lifetime_s": LIFETIME}))
+    def _name(self, label: Any) -> str:
+        return f"check-{self.kernel.instance}-{label}-{secrets.token_hex(6)}"
+
+    def _packet(self, job: Job, env: dict[str, Any]) -> dict:
+        task = self.kernel.task(job.task_id) if job.mode == "check" else None
+        delivery = next(r["delivery"] for r in task["runs"] if r["id"] == job.run_id) if task else {}
+        items = [{"id": i["id"], "command": i["command"], "timeout": env["timeout"]
+                  # 试跑里的回归项跑的是原有的检查，给足验收时的时间
+                  if job.mode == "check" or i.get("regression") else min(PROBE_TIMEOUT, env["timeout"])}
+                 for i in job.programs()]
+        done, size = {}, 0
+        for id, value in job.progress.done.items():
+            if (size := size + len(json.dumps(value))) > MAX_CARRIED:
+                break
+            done[id] = value
+        return {"verify": {
+            "mode": job.mode, "id": job.name, "contract_version": task["contract_version"] if task else 0,
+            "items": items, "check_files": job.contract.get("check_files", {}),
+            "artifacts": [{"path": a["path"], "dir": a.get("dir", False), "file": a["file"], "sha256": a["sha256"]}
+                          for a in delivery.get("artifacts", [])],
+            "base": "" if job.base is None else hashlib.sha256(job.base).hexdigest(),
+            "done": done, "broken": job.progress.broken,
+            "retry": [self.config.retry_base, self.config.retry_max],
+            "sandbox": {"url": self.config.harness_sandbox_url, "group": job.name, "token": job.sandbox_token},
+            "kernel": {"url": self.config.harness_kernel_url, "token": job.token}}}
+
+    async def _run(self, job: Job, env: dict[str, Any]) -> dict:
+        """起验收组和容器，等到报告。容器退出却没交报告、超时、服务不可用都抛 ServiceError。"""
+        runs, live = (PROBE_RUNS, MAX_PROBE * 2) if job.mode == "probe" else (1, 2)
+        checks = len(job.programs()) * runs
+        lifetime = min(600 + checks * MAX_BROKEN * (env["timeout"] + OVERHEAD), MAX_LIFETIME)
+        expires = time.time() + lifetime
+        grant = {"token": job.sandbox_token, "expires_at": expires, "image": env["image"],
+                 "resources": env["resources"], "egress": env["egress"],
+                 "max_live": live, "max_total": checks * MAX_BROKEN + 2}
+        packet = self._packet(job, env)
+
+        async def launch() -> str:
+            await self.d.call("sandbox", "PUT", f"/v1/groups/{job.name}/grant", body=grant)
+            started = await self.d.call(
+                "sandbox", "POST", "/v1/harnesses", timeout=self.config.create_timeout,
+                body={"run_id": job.name, "packet": packet, "max_lifetime_s": lifetime})
+            return started["id"]
+
+        self.active.add(job.name)
+        self.tokens[job.digest] = job
+        launching = asyncio.create_task(launch())
         try:
-            box = await asyncio.shield(create)
-            token = secrets.token_urlsafe(32)
-            await self.d.put_grant(f"/v1/sandboxes/{box['id']}/grant", "sandbox", token, box["expires_at"])
-            yield box["id"], token
+            id = await asyncio.shield(launching)
+            failures = 0
+            while True:
+                await asyncio.wait({job.report}, timeout=self.config.interval)
+                if job.report.done():
+                    return job.report.result()
+                try:
+                    found = await self.d.call("sandbox", "GET", "/v1/harnesses")
+                except ServiceError:
+                    if (failures := failures + 1) >= 3:
+                        raise
+                    continue
+                failures = 0
+                harness = next((h for h in found if h["id"] == id), None)
+                if job.report.done():  # 交完报告就退出了
+                    return job.report.result()
+                if harness is None or harness["status"] == "exited" or time.time() > expires:
+                    raise ServiceError(job.why or self._why(job, harness), job.kind)
         finally:
-            created = create.done() and not create.cancelled() and create.exception() is None
-            destroy = asyncio.create_task(self._destroy(name, create))
+            self.tokens.pop(job.digest, None)
+            destroy = asyncio.create_task(self._destroy(job.name, launching))
             self.destroying.add(destroy)
             destroy.add_done_callback(self.destroying.discard)
-            if created:  # 通常很快，等它做完；服务出故障就留在后台重试
+            # 正式验收等它清完再让出名额；试跑时人在等，不陪着清
+            if job.mode == "check" and launching.done() and not launching.cancelled() and not launching.exception():
                 await asyncio.wait({destroy}, timeout=self.config.delete_timeout)
 
-    async def _destroy(self, name: str, create: asyncio.Task) -> None:
-        """按 run_id 找出来销毁，失败就重试。创建请求没回来时等它回来。"""
-        await asyncio.wait({create})
-        created = create.exception() is None
+    @staticmethod
+    def _why(job: Job, harness: dict | None) -> str:
+        if harness is None:
+            return "验收容器不见了"
+        if harness["status"] != "exited":
+            return "验收超时"
+        error = str(harness.get("error") or "")
+        for secret in (job.token, job.sandbox_token):
+            error = error.replace(secret, "***")
+        tail = " ".join(error.split())[-300:]
+        return f"验收容器退出却没有交报告（退出码 {harness.get('exit_code')}）" + (f"：{tail}" if tail else "")
+
+    async def _destroy(self, name: str, launching: asyncio.Task) -> None:
+        """回收验收组（组里的沙箱一起销毁）和容器，失败就重试。创建请求没回来时等它回来。"""
+        await asyncio.wait({launching})
+        created = not launching.cancelled() and launching.exception() is None
         delay = min(self.config.interval, 1)
         try:
             while True:
                 try:
-                    for box in await self.d.call("sandbox", "GET", "/v1/sandboxes"):
-                        if box.get("run_id") == name:
-                            await self._delete(box["id"])
+                    await self._delete(f"/v1/groups/{name}/grant")
+                    for harness in await self.d.call("sandbox", "GET", "/v1/harnesses"):
+                        if harness.get("run_id") == name:
+                            await self._delete(f"/v1/harnesses/{harness['id']}")
                     return
                 except ServiceError as e:
-                    log.warning("销毁验收沙箱失败：%s", e)
+                    log.warning("清理验收容器失败：%s", e)
                     if not created:
                         return  # 多半什么也没建出来，万一有由定期清理兜底
                 await asyncio.sleep(delay)
@@ -363,40 +353,10 @@ class Verifier:
         finally:
             self.active.discard(name)
 
-    async def _delete(self, id: str) -> None:
-        await self.d.call("sandbox", "DELETE", f"/v1/sandboxes/{id}", timeout=self.config.delete_timeout)
+    async def _delete(self, path: str) -> None:
+        await self.d.call("sandbox", "DELETE", path, timeout=self.config.delete_timeout)
 
-    async def _request(self, method: str, id: str, token: str, what: str, timeout: float,
-                       **kw: Any) -> tuple[int, dict]:
-        url = f"{self.config.sandbox_url.rstrip('/')}/v1/sandboxes/{id}/{what}"
-        try:
-            async with self.d.session.request(
-                    method, url, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=timeout), **kw) as r:
-                body = json.loads(await r.read())
-                return r.status, body
-        except TimeoutError:
-            raise ServiceError("沙箱服务超时") from None
-        except (aiohttp.ClientError, ValueError) as e:
-            raise ServiceError(f"连不上沙箱服务（{type(e).__name__}）") from None
-
-    async def _put(self, id: str, token: str, path: str, data: bytes) -> None:
-        status, body = await self._request("PUT", id, token, "files", 180, params={"path": path}, data=data)
-        if status == 200:
-            return
-        if status in (400, 413) or body.get("kind") in ("sandbox_error", "resource_exceeded"):
-            raise Unplaceable(f"往 {path} 放文件失败：{body.get('error', status)}")
-        raise ServiceError(f"放文件时沙箱服务返回 {status}")
-
-    async def _exec(self, id: str, token: str, cmd: list[str], timeout: float) -> dict:
-        status, body = await self._request(
-            "POST", id, token, "exec", timeout + 60, json={"cmd": cmd, "timeout": timeout})
-        if status == 200:
-            return body
-        if body.get("kind") in ("sandbox_not_found", "resource_exceeded") or not await self._alive(id):
-            raise Broke(body.get("error", status))
-        raise ServiceError(f"执行命令时沙箱服务返回 {status}")
-
-    async def _alive(self, id: str) -> bool:
-        boxes = await self.d.call("sandbox", "GET", "/v1/sandboxes")
-        return any(b["id"] == id and b.get("status") == "running" for b in boxes)
+    def remember(self, token: bytes, report: bytes) -> None:
+        self.accepted[token] = report
+        while len(self.accepted) > MAX_ACCEPTED:
+            del self.accepted[next(iter(self.accepted))]

@@ -129,6 +129,18 @@ async def stack(tmp_path, front=()):
             await server.close()
 
 
+def passing(s, output):
+    """代替验收容器：程序项一律通过。"""
+    async def verify(task_id, run_id, progress):
+        items = [i for i in s.kernel.task(task_id)["contract"]["acceptance"] if i["kind"] == "program"]
+        s.kernel.record_checks(run_id, {i["id"]: True for i in items}, {
+            i["id"]: {"command": i["command"], "exit_code": 0, "timed_out": False, "stdout": output, "stderr": ""}
+            for i in items})
+        s.verifier.d.wake.set()
+
+    return verify
+
+
 def test_whole_flow(tmp_path):
     goal = "写 add 函数 " + PAYLOAD
     first = "已经提出来了：\n\n- **加粗**和 `add()`\n- [链接](javascript:alert(1))\n\n" + PAYLOAD
@@ -147,11 +159,7 @@ def test_whole_flow(tmp_path):
                 runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
                 return []
 
-            async def check(env, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
-                return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
-                              "stdout": PAYLOAD, "stderr": ""}
-
-            verifier.probe, verifier._check = probe, check
+            verifier.probe, verifier._verify = probe, passing(s, PAYLOAD)
 
             async def work():
                 """子任务开始后替执行者交付。"""
@@ -225,11 +233,7 @@ def test_choosing_who_judges(tmp_path, monkeypatch):
                 runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
                 return []
 
-            async def check(env, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
-                return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
-                              "stdout": "", "stderr": ""}
-
-            s.verifier.probe, s.verifier._check = probe, check
+            s.verifier.probe, s.verifier._verify = probe, passing(s, "")
 
             async def act(what):
                 if what == "hold_draft":

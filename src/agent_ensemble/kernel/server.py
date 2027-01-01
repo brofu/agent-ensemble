@@ -1,4 +1,6 @@
-"""内核的 HTTP 接口：人的操作，加上给执行者的 /v1/run/*（见 run_api.py）。调度和验收程序不对外开放。"""
+"""内核的 HTTP 接口：人的操作，加上给执行者的 /v1/run/*（见 run_api.py）和给验收容器的
+/v1/verify/*（见 verify_api.py）。调度不对外开放。
+"""
 
 import asyncio
 import hashlib
@@ -11,7 +13,7 @@ from typing import Any
 from aiohttp import web
 
 from .. import project
-from . import dashboard, run_api
+from . import dashboard, run_api, verify_api
 from . import web as pages
 from .dispatcher import Dispatcher, ServiceError
 from .drafter import DraftFailed, Drafter
@@ -20,9 +22,9 @@ from .profiles import FRONT
 from .states import IllegalTransition, State
 from .usage import NoUsage, UsageSource
 from .verifier import Verifier
+from .verify_api import VERIFIER
 
 KERNEL = web.AppKey("kernel", Kernel)
-VERIFIER = web.AppKey("verifier", Verifier)
 DRAFTER = web.AppKey("drafter", Drafter)
 USAGE = web.AppKey("usage", object)
 MAX_BODY = 8 << 20  # 契约里有 check_files
@@ -35,8 +37,8 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
     @web.middleware
     async def guard(request: web.Request, handler: Any) -> web.StreamResponse:
         resource = request.match_info.route.resource
-        if dispatcher and resource and resource.canonical.startswith(run_api.PREFIX):
-            return await handler(request)  # 由 run_api 自己核对 Run 凭证
+        if dispatcher and resource and resource.canonical.startswith((run_api.PREFIX, verify_api.PREFIX)):
+            return await handler(request)  # 由 run_api、verify_api 自己核对 Run 凭证、验收凭证
         if denied := pages.authenticate(request, expected):
             return denied
         try:
@@ -65,6 +67,7 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
         app[run_api.DISPATCHER] = dispatcher
         app.add_routes(run_api.routes)
         app[VERIFIER] = Verifier(dispatcher)
+        app.add_routes(verify_api.routes)
         app[DRAFTER] = Drafter(dispatcher)
         app.cleanup_ctx.append(_dispatching)
     return app

@@ -69,6 +69,11 @@ def test_draft_approve_cancel(ens, tmp_path):
     assert ens("status", "T99")[0] == 1
 
 
+def test_web_prints_a_one_time_link(ens):
+    code, out = ens("web", "--no-open")
+    assert code == 0 and f"http://{cli.HOST}:{cli.PORT}/login#" in out
+
+
 def test_api_needs_the_token(ens):
     for headers in ({}, {"Authorization": "Bearer wrong"}):
         with pytest.raises(urllib.error.HTTPError) as e:

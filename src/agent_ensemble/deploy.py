@@ -176,7 +176,8 @@ def source_hash(name: str) -> str:
     root = repository()
     files = [root / "images" / name / "Dockerfile"]
     if name not in ("coding", "web"):
-        files += [root / "pyproject.toml", root / "uv.lock", *sorted((root / "src").rglob("*.py"))]
+        files += [root / "pyproject.toml", root / "uv.lock", *sorted(  # 含网页的静态文件
+            p for p in (root / "src").rglob("*") if p.is_file() and "__pycache__" not in p.parts)]
     digest = hashlib.sha256()
     for path in files:
         digest.update(f"{path.relative_to(root)}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
@@ -255,7 +256,7 @@ def up(replace_key: bool = False, mock: bool = False, subscription: bool = False
     if subscription:
         call("POST", "/v1/usage", {"max_usage": max_usage})  # 每次 up 重新起算
         print(f"订阅用量自现在起最多涨 {max_usage:g} 个百分点（响应里有用量数据时）")
-    print('已启动。新建任务：uv run ens new "目标" --budget 5（停止：uv run ens down）')
+    print('已启动。打开网页：uv run ens web；或命令行新建任务：uv run ens new "目标" --budget 5（停止：uv run ens down）')
 
 
 def leftovers(scope: str) -> tuple[list[str], list[str]]:

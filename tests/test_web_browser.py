@@ -1,0 +1,248 @@
+"""用真浏览器走网页：真实内核、调度器、记忆服务和前台 harness，配假模型、假沙箱和假 LLM Proxy。
+
+设 ENS_WEBSHOTS=目录 会顺便截图。
+"""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import subprocess
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestServer
+
+from agent_ensemble.kernel import dispatcher as dispatching
+from agent_ensemble.kernel.kernel import Kernel
+from agent_ensemble.kernel.server import VERIFIER, make_app
+from agent_ensemble.memory import server as memory
+from agent_ensemble.sandbox import server as sandbox
+from fake_model import Model
+from test_dispatcher import HUMAN, auth, no_internal_errors  # noqa: F401
+from test_draft import Drafting, reply
+from test_front_harness import Boxes, Processes
+from test_web import USD, FakeUsage, deliver, mixed, tar_of
+
+SCRIPT = Path(__file__).with_name("web_browser.cjs")
+PAYLOAD = "<img src=x onerror=window.pwned=1><script>window.pwned=1</script>"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+# 预览里的页面：能跑脚本，但碰不到凭证、内核接口和父页面
+PAGE = """<!doctype html><meta charset="utf-8"><title>游戏</title><body>加载中
+<script>window.found = {inline: true};</script>
+<script type="module" src="app.js"></script>"""
+APP = """const found = window.found;
+found.module = true;
+found.own = await fetch("data.json").then((r) => r.json()).then((d) => d.v, () => "failed");
+try { document.cookie; found.cookie = "read"; } catch { found.cookie = "blocked"; }
+found.api = await fetch("/v1/tasks").then(() => "ok", () => "failed");
+found.absolute = await fetch(new URL("/v1/tasks", import.meta.url), {method: "POST", mode: "no-cors"})
+  .then(() => "ok", () => "failed");
+try { parent.document.title = "pwned"; found.parent = "ok"; } catch { found.parent = "blocked"; }
+try { localStorage.setItem("a", "1"); found.storage = "ok"; } catch { found.storage = "blocked"; }
+const out = document.createElement("pre");
+out.id = "done";
+out.textContent = JSON.stringify(found);
+document.body.replaceChildren(out);
+"""
+FILES = {"index.html": PAGE.encode(), "app.js": APP.encode(), "data.json": b'{"v": "ok"}', "dot.png": PNG,
+         "other.html": '<meta charset="utf-8">另一个页面'.encode(), f"{PAYLOAD.split('<script>')[0]}.txt": PAYLOAD.encode()}
+
+
+def has_playwright():
+    return bool(shutil.which("node")) and subprocess.run(
+        ["node", "-e", "require('playwright')"], capture_output=True).returncode == 0
+
+
+pytestmark = [pytest.mark.docker, pytest.mark.browser,
+              pytest.mark.skipif(not has_playwright(), reason="没有 node 和 playwright")]
+
+
+class Stack:
+    def __init__(self, kernel, service, proxy):
+        self.kernel, self.proxy, self.verifier = kernel, proxy, service.app.get(VERIFIER)
+        self.base = str(service.make_url("")).rstrip("/")
+
+    async def browse(self, scenario, on_need=None, **extra):
+        async with aiohttp.ClientSession() as http:
+            async with http.post(self.base + "/v1/login", headers=auth(HUMAN), json={}) as r:
+                code = (await r.json())["code"]
+        env = {**os.environ, "SCENARIO": scenario, "BASE": self.base, "CODE": code, "PAYLOAD": PAYLOAD,
+               "SHOTS": os.environ.get("ENS_WEBSHOTS", ""), **{k: str(v) for k, v in extra.items()}}
+        proc = await asyncio.create_subprocess_exec(
+            "node", str(SCRIPT), env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        errors = asyncio.create_task(proc.stderr.read())
+        try:
+            while line := await proc.stdout.readline():
+                if line.startswith(b"NEED:"):
+                    await on_need(line[5:].decode().strip())
+                    proc.stdin.write(b"ok\n")
+            await proc.wait()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == 0, (await errors).decode()[-4000:]
+
+    async def until(self, check, seconds=30):
+        async with asyncio.timeout(seconds):
+            while not check():
+                await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def stack(tmp_path, front=()):
+    model = Model(front=list(front))
+    proxy = Drafting()
+    harness = Processes(tmp_path / "harness")
+    admin = {n: secrets.token_urlsafe(32) for n in ("sandbox", "memory")}
+    for name, token in admin.items():
+        (tmp_path / f"{name}-admin-token").write_text(token)
+    (tmp_path / "proxy-admin-key").write_text(proxy.admin)
+    servers = [TestServer(a) for a in (
+        sandbox.make_app(Boxes(tmp_path / "ws"), admin["sandbox"], tmp_path / "commands.jsonl", harness),
+        memory.make_app(admin["memory"], tmp_path / "memory.db"), proxy.app(), model.app())]
+    for server in servers:
+        await server.start_server()
+    urls = [str(s.make_url("")).rstrip("/") for s in servers]
+    config = dispatching.Config(
+        tmp_path, sandbox_url=urls[0], memory_url=urls[1], proxy_url=urls[2], harness_sandbox_url=urls[0],
+        harness_memory_url=urls[1], harness_model_url=urls[3], front_idle=60, interval=0.05, linger=0.3,
+        spend_interval=0.5)
+    kernel = Kernel(tmp_path / "kernel.db")
+    dispatcher = dispatching.Dispatcher(kernel, config)
+    service = TestServer(make_app(kernel, HUMAN, dispatcher))
+    await service.start_server()
+    config.harness_kernel_url = str(service.make_url("")).rstrip("/")
+    try:
+        yield Stack(kernel, service, proxy)
+    finally:
+        await service.close()
+        kernel.store.close()
+        for server in servers:
+            await server.close()
+
+
+def test_whole_flow(tmp_path):
+    goal = "写 add 函数 " + PAYLOAD
+    first = "已经提出来了：\n\n- **加粗**和 `add()`\n- [链接](javascript:alert(1))\n\n" + PAYLOAD
+    front = [("propose_task", {"goal": goal, "profile": "web", "budget_usd": 1}), first,
+             "验收标准起草好了，请批准"]
+
+    async def main():
+        async with stack(tmp_path, front) as s:
+            s.proxy.replies = [reply({"goal": goal, "acceptance": [
+                {"id": "t", "kind": "program", "description": "能跑 " + PAYLOAD, "command": "test -e site"},
+                {"id": "h", "kind": "human", "description": "好玩 " + PAYLOAD}], "questions": ["要几位数？" + PAYLOAD]})]
+            # 批准前的试跑和验收不在这里测（假沙箱不执行命令），换成固定结果
+            verifier = s.verifier
+
+            async def probe(contract, profile, base=None, evidence=None):
+                return []
+
+            async def check(profile, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
+                return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
+                              "stdout": PAYLOAD, "stderr": ""}
+
+            verifier.probe, verifier._check = probe, check
+
+            async def work():
+                """子任务开始后替执行者交付。"""
+                def running():
+                    return [r for r in s.kernel.open_runs()
+                            if r["task_profile"] != "front" and r["task_state"] == "running"]
+
+                await s.until(running, 60)
+                (run,) = running()
+                data = tar_of(FILES)
+                folder = tmp_path / "artifacts" / f"run-{run['id']}"
+                folder.mkdir(parents=True)
+                (folder / "001.tar").write_bytes(data)
+                s.kernel.submit(run["id"], {"summary": "做好了 " + PAYLOAD, "known_issues": [PAYLOAD], "artifacts": [{
+                    "path": "/workspace/site", "file": "001.tar", "size": len(data), "dir": True,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "skipped": {"names": [], "total": 0, "truncated": False}}]})
+
+            async def idle(_):
+                root = s.kernel.tasks()[0]["id"]
+                await s.until(lambda: s.kernel.task(root)["state"] == "waiting")
+
+            worker = asyncio.create_task(work())
+            try:
+                await s.browse("flow", idle)
+                await worker
+            finally:
+                worker.cancel()
+            assert [t["state"] for t in s.kernel.tasks()] == ["done", "done"]
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
+def test_changed_contract_cannot_be_approved_from_the_old_card(tmp_path):
+    def contract(goal):
+        return {"goal": goal, "acceptance": [{"id": "h", "kind": "human", "description": "可以"}]}
+
+    async def main():
+        async with stack(tmp_path) as s:
+            task = s.kernel.create_project("旧目标", 1_000_000)
+            assert s.kernel.set_contract(task, contract("第一版目标")) == 2
+
+            async def bump(_):
+                s.kernel.set_contract(task, contract("第二版目标"))
+
+            await s.browse("stale", bump, TASK=task)
+            assert s.kernel.task(task)["events"][-1]["data"].get("contract_version", 3) == 3
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
+def test_preview_is_isolated(tmp_path):
+    async def main():
+        async with stack(tmp_path) as s:
+            task = s.kernel.create_project("做网页", 1_000_000)
+            deliver(s.kernel, task, FILES)
+            await s.browse("preview", TASK=task)
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
+def test_dashboard(tmp_path):
+    async def main():
+        kernel = Kernel(tmp_path / "kernel.db")
+        root, tasks = mixed(kernel)
+        plain = kernel.create_project("命令行建的任务", 3 * USD)
+        kernel.create_project("别人的任务", USD, tenant="other")
+        ids = [root, *tasks.values(), plain]
+        usage = await FakeUsage().usage(ids)
+
+        def total(u):
+            return sum(m.input + m.cache_read + m.cache_write + m.output for m in u.values())
+
+        with_data, without = tasks["judging"], tasks["done"]
+        if usage[with_data] is None:
+            with_data, without = tasks["done"], tasks["judging"]
+        spent = sum(kernel.task(i)["spent_micros"] for i in ids)
+        expected = {
+            "root": root, "rows": len(ids), "with": with_data, "without": without, "judging": tasks["judging"],
+            "input": f"{1000 * with_data + 5:,}", "total": f"{total(usage[with_data]):,}",
+            "sum": f"{sum(total(u) for u in usage.values() if u):,}", "spent": f"{spent / USD:.2f}",
+            "richest": max(ids, key=lambda i: kernel.task(i)["spent_micros"])}
+        service = TestServer(make_app(kernel, HUMAN, usage_source=FakeUsage()))
+        await service.start_server()
+
+        async def spend(_):
+            kernel.record_spent(without, 9 * USD)
+
+        try:
+            await Stack(kernel, service, None).browse("dashboard", spend, EXPECTED=json.dumps(expected))
+        finally:
+            await service.close()
+            kernel.store.close()
+
+    asyncio.run(asyncio.wait_for(main(), 90))

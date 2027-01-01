@@ -2,30 +2,34 @@
 
 import asyncio
 import hashlib
-import hmac
 import json
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
 from .. import project
-from . import run_api
+from . import dashboard, run_api
+from . import web as pages
 from .dispatcher import Dispatcher, ServiceError
 from .drafter import DraftFailed, Drafter
 from .kernel import Conflict, Kernel, NotFound
 from .profiles import FRONT
 from .states import IllegalTransition, State
+from .usage import NoUsage, UsageSource
 from .verifier import Verifier
 
 KERNEL = web.AppKey("kernel", Kernel)
 VERIFIER = web.AppKey("verifier", Verifier)
 DRAFTER = web.AppKey("drafter", Drafter)
+USAGE = web.AppKey("usage", object)
 MAX_BODY = 8 << 20  # 契约里有 check_files
 
 
-def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -> web.Application:
+def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
+             usage_source: UsageSource | None = None) -> web.Application:
     expected = f"Bearer {token}".encode()
 
     @web.middleware
@@ -33,12 +37,11 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -
         resource = request.match_info.route.resource
         if dispatcher and resource and resource.canonical.startswith(run_api.PREFIX):
             return await handler(request)  # 由 run_api 自己核对 Run 凭证
-        given = request.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
-        if not hmac.compare_digest(given, expected):
-            return web.json_response({"error": "凭证无效"}, status=401)
+        if denied := pages.authenticate(request, expected):
+            return denied
         try:
             response = await handler(request)
-            if dispatcher and request.method != "GET":
+            if dispatcher and request.method not in ("GET", "HEAD"):
                 dispatcher.wake.set()
             return response
         except NotFound as e:
@@ -54,7 +57,10 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -
 
     app = web.Application(middlewares=[guard], client_max_size=MAX_BODY)
     app[KERNEL] = kernel
+    app[USAGE] = usage_source or NoUsage()
     app.add_routes(routes)
+    home = dispatcher.config.home if dispatcher else kernel.inputs.parent
+    pages.setup(app, kernel, home / "artifacts")
     if dispatcher:
         app[run_api.DISPATCHER] = dispatcher
         app.add_routes(run_api.routes)
@@ -90,8 +96,8 @@ async def _body(request: web.Request, required: set[str], optional: set[str] = f
 
 
 def _tenant(request: web.Request) -> str:
-    """由凭证决定，不看请求内容。现在只有一个本地凭证，以后接登录只改这里。"""
-    return "local"
+    """由凭证决定（见 web.authenticate），不看请求内容。以后接登录只改那里。"""
+    return request[pages.TENANT]
 
 
 def _target(request: web.Request) -> tuple[Kernel, int]:
@@ -327,6 +333,31 @@ async def close_project(request: web.Request) -> web.Response:
     kernel, task_id = _chat(request)
     kernel.close(task_id)
     return _project(request, task_id)
+
+
+async def _dashboard(request: web.Request, root: int | None) -> web.Response:
+    """仪表盘一页所需的全部数据。没有 token 数据的任务 usage 为 null。"""
+    kernel, dispatcher = request.app[KERNEL], request.app.get(run_api.DISPATCHER)
+    rows = dashboard.rows(kernel, _tenant(request), root)
+    used = await request.app[USAGE].usage([r["id"] for r in rows])
+    for row in rows:
+        models = used.get(row["id"])
+        row["usage"] = None if models is None else {name: asdict(u) for name, u in models.items()}
+        row["waiting_for"] = _view(request, row)["waiting_for"]
+    mode = "real"
+    if dispatcher:
+        mode = "subscription" if dispatcher.config.subscription else "mock" if dispatcher.config.mock else "real"
+    return web.json_response({"tasks": rows, "totals": dashboard.totals(kernel, rows), "mode": mode})
+
+
+@routes.get("/v1/dashboard")
+async def overview(request: web.Request) -> web.Response:
+    return await _dashboard(request, None)
+
+
+@routes.get(PROJECT + "/dashboard")
+async def project_dashboard(request: web.Request) -> web.Response:
+    return await _dashboard(request, _chat(request)[1])
 
 
 async def _probe(request: web.Request, contract: dict, profile: str, base: bytes | None) -> None:

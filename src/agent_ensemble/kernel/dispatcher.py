@@ -50,6 +50,7 @@ class Config:
     max_runs: int = 4  # 同时干活的 Run，不含前台
     max_fronts: int = 4  # 同时在回话的前台
     front_idle: float = 300  # 前台空闲这么久就释放容器
+    mock: bool = False  # 上游是假模型，界面上标明花费是模拟的
     subscription: bool = False  # 订阅模式：代理是我们的网关，起草要经 harness
     interval: float = 2  # 轮询间隔（秒），下同
     retry_base: float = 5
@@ -78,6 +79,7 @@ class Config:
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
         c.max_fronts = int(env.get("ENS_MAX_FRONTS", c.max_fronts))
         c.subscription = env.get("ENS_SUBSCRIPTION") == "1"
+        c.mock = env.get("ENS_MOCK") == "1"
         return c
 
 

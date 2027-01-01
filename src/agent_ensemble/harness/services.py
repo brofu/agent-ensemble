@@ -71,24 +71,52 @@ class Kernel:
             raise End("quiet")
         return status, body
 
-    async def answer(self, question_id: int) -> str:
-        """长轮询到有答复为止，网络和服务端错误退避后重来。"""
+    async def _poll(self, path: str, params: dict, field: str, ready, what: str):
+        """长轮询到 body[field] 可用为止，网络和服务端错误退避后重来。"""
         delay = 0.2
         while True:
             try:
-                status, body = await self.call("GET", "/v1/run/answer", timeout=45,
-                                               params={"question_id": str(question_id), "wait": "30"})
+                status, body = await self.call("GET", path, timeout=45, params={**params, "wait": "30"})
             except (Unreachable, Unknown):
                 status, body = 503, {}
             if status == 200:
-                if isinstance(body.get("answer"), str):
-                    return body["answer"]
+                if ready(body.get(field)):
+                    return body[field]
                 delay = 0.2
-                if "answer" in body:  # 内核没有挂住请求时也不空转
+                if field in body:  # 内核没有挂住请求时也不空转
                     await asyncio.sleep(delay)
                     continue
             elif status < 500:
-                raise End("fail", "crashed", f"查询答复被拒绝：{status}")
+                raise End("fail", "crashed", f"{what}被拒绝：{status}")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    async def answer(self, question_id: int) -> str:
+        return await self._poll("/v1/run/answer", {"question_id": str(question_id)}, "answer",
+                                lambda v: isinstance(v, str), "查询答复")
+
+    async def messages(self) -> list[dict]:
+        """前台还没处理的消息，没有就一直等。"""
+        return await self._poll("/v1/run/messages", {}, "messages",
+                                lambda v: isinstance(v, list) and bool(v), "查询消息")
+
+    async def reply(self, text: str, upto: int) -> None:
+        delay, unsure = 0.2, False  # unsure：之前有一次可能已经生效
+        while True:
+            try:
+                status, _ = await self.call("POST", "/v1/run/reply", json={"text": text, "upto": upto},
+                                            delays=())
+            except Unreachable:
+                pass
+            except Unknown:
+                unsure = True
+            else:
+                # 已经生效时再发：没有新消息是 409（任务不在执行中），有则是 400（upto 不是未处理消息）
+                if status == 200 or unsure and status in (400, 409):
+                    return
+                if status < 500:
+                    raise End("fail", "crashed", f"回复被拒绝：{status}")
+                unsure = True
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 

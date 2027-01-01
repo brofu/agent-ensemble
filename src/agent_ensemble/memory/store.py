@@ -168,17 +168,27 @@ class Store:
             raise
         self.used[run_id] = used
 
-    def load(self, run_id: str, key: Key) -> bytes:
+    def load(self, run_ids: list[str], key: Key) -> bytes:
+        """几个 Run 的记录按写入顺序合并，uuid 重复的只取第一条。名单经 json_each 传入，不受变量个数限制。"""
         rows = self.db.execute(
-            "SELECT entry FROM entries WHERE run_id = ? AND project_key = ? AND session_id = ?"
-            " AND subpath = ? ORDER BY id", (run_id, *key))
-        joined = ",".join(text for text, in rows)
+            "SELECT uuid, entry FROM entries WHERE run_id IN (SELECT value FROM json_each(?))"
+            " AND project_key = ? AND session_id = ? AND subpath = ? ORDER BY id", (json.dumps(run_ids), *key))
+        seen: set[str] = set()
+        found = []
+        for uuid, text in rows:
+            if uuid is not None:
+                if uuid in seen:
+                    continue
+                seen.add(uuid)
+            found.append(text)
+        joined = ",".join(found)
         return (f'{{"entries":[{joined}]}}' if joined else '{"entries":null}').encode()
 
-    def subkeys(self, run_id: str, project_key: str, session_id: str) -> list[str]:
+    def subkeys(self, run_ids: list[str], project_key: str, session_id: str) -> list[str]:
         rows = self.db.execute(
-            "SELECT DISTINCT subpath FROM entries WHERE run_id = ? AND project_key = ?"
-            " AND session_id = ? AND subpath != '' ORDER BY subpath", (run_id, project_key, session_id))
+            "SELECT DISTINCT subpath FROM entries WHERE run_id IN (SELECT value FROM json_each(?))"
+            " AND project_key = ? AND session_id = ? AND subpath != '' ORDER BY subpath",
+            (json.dumps(run_ids), project_key, session_id))
         return [subpath for subpath, in rows]
 
     def page(self, run_id: str, after: int, limit: int) -> bytes:

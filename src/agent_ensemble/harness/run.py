@@ -13,6 +13,7 @@ import signal
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import aiohttp
@@ -21,7 +22,7 @@ from claude_agent_sdk import (AgentDefinition, AssistantMessage, ClaudeAgentOpti
                               UserMessage, create_sdk_mcp_server, tool)
 
 from ..gateway import TASK_HEADER
-from ..kernel.profiles import PROFILES
+from ..kernel.profiles import FRONT, PROFILES
 from . import tools
 from .services import End, Http, Kernel, MemoryStore, Unknown, Unreachable
 
@@ -31,6 +32,10 @@ FIELDS = {"run_id": str, "contract": dict, "profile": str, "lead_model": str, "w
 # 订阅模式起草契约：只有 contract 工具，没有沙箱
 DRAFT_FIELDS = {"run_id": str, "draft": dict, "lead_model": str, "max_output_tokens": int,
                 "model": {"url", "key"}, "kernel": {"url", "token"}}
+# 前台：没有沙箱、历史和带入的项目，多一个固定的会话编号
+FRONT_FIELDS = {"run_id": str, "contract": dict, "profile": str, "lead_model": str, "worker_model": str,
+                "max_output_tokens": int, "model": {"url", "key"}, "kernel": {"url", "token"},
+                "memory": {"url", "token"}, "session": str}
 # 订阅模式下沙箱服务给 model 添上的订阅登录凭证，只交给 CLI
 OPTIONAL = {"model": {"oauth"}}
 SANDBOX_TOOLS = [f"mcp__sandbox__{n}" for n in ("bash", "read_file", "write_file", "edit_file")]
@@ -77,7 +82,9 @@ def load_packet(data: bytes) -> dict:
         packet = json.loads(data)
     except (ValueError, RecursionError):
         raise ValueError("不是合法的 JSON") from None
-    fields = DRAFT_FIELDS if isinstance(packet, dict) and "draft" in packet else FIELDS
+    fields = FIELDS
+    if isinstance(packet, dict):
+        fields = DRAFT_FIELDS if "draft" in packet else FRONT_FIELDS if packet.get("profile") == FRONT else FIELDS
     if not isinstance(packet, dict) or set(packet) != set(fields):
         raise ValueError(f"需要且只能有这些字段：{', '.join(fields)}")
     for name, kind in fields.items():
@@ -92,6 +99,13 @@ def load_packet(data: bytes) -> dict:
         raise ValueError("history 须为字符串列表")
     if packet["max_output_tokens"] < 0:
         raise ValueError("max_output_tokens 须大于 0")
+    if "session" in packet:
+        try:
+            valid = str(uuid.UUID(packet["session"])) == packet["session"]
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("session 须为 UUID")
     return packet
 
 
@@ -125,9 +139,12 @@ class Run:
         for percent in WARN_AT:
             if percent < self.warned and (total - spent) * 100 < total * percent:
                 self.warned = percent
-                text = f"预算提醒：剩余不到 {percent}%（已花 {_money(spent)}，总共 {_money(total)}）。"
-                return text + ("请立即收尾，用 submit 提交现有成果。" if percent == WARN_AT[0] else "")
+                return self.warning(percent, spent, total)
         return ""
+
+    def warning(self, percent: int, spent: int, total: int) -> str:
+        text = f"预算提醒：剩余不到 {percent}%（已花 {_money(spent)}，总共 {_money(total)}）。"
+        return text + ("请立即收尾，用 submit 提交现有成果。" if percent == WARN_AT[0] else "")
 
     def end(self, outcome: End) -> None:
         if not self.outcome:
@@ -189,10 +206,29 @@ class Run:
             env["ANTHROPIC_API_KEY"] = p["model"]["key"]
         return env
 
+    def common_options(self, base: Path, system: str, lead: str, worker: str, retries: int | None) -> dict:
+        """各种会话都一样的选项。"""
+        prompt = base / "system.md"
+        prompt.write_text(system)
+        return dict(
+            model=lead, system_prompt={"type": "file", "path": str(prompt)}, cwd=str(base / "work"),
+            env=self.env(base, lead, worker, retries),
+            disallowed_tools=["Read(//**)"],  # 提示词里的 @路径 会读本机文件
+            strict_mcp_config=True, setting_sources=[], skills=[], plugins=[], permission_mode="dontAsk",
+            stderr=lambda line: None, max_buffer_size=16 << 20)
+
+    def hooks(self) -> dict:
+        return {"PreToolUse": [HookMatcher(hooks=[self.before_tool])],
+                "PostToolUse": [HookMatcher(hooks=[self.after_tool])],
+                "PostToolUseFailure": [HookMatcher(hooks=[self.after_tool])]}
+
+    async def client(self, base: Path, http: dict, kernel: Kernel, retries: int | None) -> ClaudeSDKClient:
+        servers = tools.build(self, tools.Sandbox(http["sandbox"], self.packet["sandbox"]["id"]), kernel)
+        return ClaudeSDKClient(self.options(base, servers, MemoryStore(http["memory"]), retries))
+
     def options(self, base: Path, servers: dict, store: MemoryStore, retries: int | None) -> ClaudeAgentOptions:
         p = self.packet
         lead, worker = p["lead_model"], p["worker_model"]
-        prompt = base / "system.md"
         tools = PROFILES[p["profile"]].tools
         text = SYSTEM.format(contract=json.dumps(p["contract"], ensure_ascii=False, indent=2), tools=tools)
         if p["input"]:
@@ -201,21 +237,12 @@ class Run:
             text += HISTORY.format(history=json.dumps(p["history"], ensure_ascii=False, indent=2))
         if self.budget:
             text += SPENDING.format(*map(_money, self.budget))
-        prompt.write_text(text)
-        env = self.env(base, lead, worker, retries)
         return ClaudeAgentOptions(
-            model=lead, system_prompt={"type": "file", "path": str(prompt)}, cwd=str(base / "work"), env=env,
-            tools=["Agent"], allowed_tools=["Agent", *SANDBOX_TOOLS, *KERNEL_TOOLS],
-            disallowed_tools=["Read(//**)"],  # 提示词里的 @路径 会读本机文件
-            mcp_servers=servers, strict_mcp_config=True, setting_sources=[], skills=[], plugins=[],
-            permission_mode="dontAsk",
+            **self.common_options(base, text, lead, worker, retries),
+            tools=["Agent"], allowed_tools=["Agent", *SANDBOX_TOOLS, *KERNEL_TOOLS], mcp_servers=servers,
             agents={"worker": AgentDefinition(description="执行具体工作：写代码、跑命令、查资料", prompt=f"{WORKER}沙箱里有：{tools}。" + (WORKER_PROJECT if p["input"] else ""),
                                               tools=SANDBOX_TOOLS, model=worker)},
-            hooks={"PreToolUse": [HookMatcher(hooks=[self.before_tool])],
-                   "PostToolUse": [HookMatcher(hooks=[self.after_tool])],
-                   "PostToolUseFailure": [HookMatcher(hooks=[self.after_tool])]},
-            session_store=store, session_store_flush="eager",
-            stderr=lambda line: None, max_buffer_size=16 << 20)
+            hooks=self.hooks(), session_store=store, session_store_flush="eager")
 
     # ---- 起草契约 ----
 
@@ -248,16 +275,11 @@ class Run:
             return {"continue_": False, "stopReason": "起草完成"} if self.turn == "submit" else {}
 
         server = create_sdk_mcp_server("draft", tools=[tool("contract", spec["description"], spec["schema"])(submit)])
-        prompt = base / "system.md"
-        prompt.write_text(spec["system"])
         model = p["lead_model"]
         return ClaudeAgentOptions(
-            model=model, system_prompt={"type": "file", "path": str(prompt)}, cwd=str(base / "work"),
-            env=self.env(base, model, model, retries), tools=[], allowed_tools=[CONTRACT_TOOL],
-            disallowed_tools=["Read(//**)"], mcp_servers={"draft": server}, strict_mcp_config=True,
-            setting_sources=[], skills=[], plugins=[], permission_mode="dontAsk",
-            hooks={"PostToolUse": [HookMatcher(hooks=[stop])]},
-            stderr=lambda line: None, max_buffer_size=16 << 20)
+            **self.common_options(base, spec["system"], model, model, retries),
+            tools=[], allowed_tools=[CONTRACT_TOOL], mcp_servers={"draft": server},
+            hooks={"PostToolUse": [HookMatcher(hooks=[stop])]})
 
     async def draft(self, client: ClaudeSDKClient, kernel: Kernel) -> None:
         """模型调用 contract 工具交稿；只用文字回复也算一次不合格。次数由内核数。"""
@@ -294,35 +316,38 @@ class Run:
                     raise End("done")
             message = why
 
+    async def turn_result(self, client: ClaudeSDKClient, message: str) -> ResultMessage:
+        """发一条消息，跑完一轮。提交、抄送失败、拒绝和模型错误都以 End 抛出。"""
+        await client.query(message)
+        result, refused, texts = None, False, []
+        async for m in client.receive_response():
+            if isinstance(m, MirrorErrorMessage):
+                if self.turn != "submit":
+                    raise End("fail", "crashed", "会话抄送失败")
+            elif isinstance(m, AssistantMessage) and not m.parent_tool_use_id:
+                refused |= m.stop_reason == "refusal"
+                if m.error:
+                    texts += [b.text for b in m.content if isinstance(b, TextBlock)]
+            elif isinstance(m, ResultMessage):
+                result = m
+        if self.turn == "submit":
+            raise End("done")
+        if result is None:
+            raise End("fail", "crashed", "模型会话意外结束")
+        if refused or result.stop_reason == "refusal":
+            raise End("fail", "model_refused", "模型拒绝执行")
+        if result.is_error:
+            raise classify(result.api_error_status,
+                           " ".join(dict.fromkeys([*texts, result.result or "", *(result.errors or [])])))
+        return result
+
     async def converse(self, client: ClaudeSDKClient, kernel: Kernel) -> None:
         """多轮对话，直到有结果（抛 End）。"""
         await client.connect()
         message, reminders = "请开始执行任务。", 0
         while True:
             self.turn = ""
-            await client.query(message)
-            result, refused, mirror_failed, texts = None, False, False, []
-            async for m in client.receive_response():
-                if isinstance(m, MirrorErrorMessage):
-                    mirror_failed = True
-                    if self.turn != "submit":
-                        raise End("fail", "crashed", "会话抄送失败")
-                elif isinstance(m, AssistantMessage) and not m.parent_tool_use_id:
-                    refused |= m.stop_reason == "refusal"
-                    if m.error:
-                        texts += [b.text for b in m.content if isinstance(b, TextBlock)]
-                elif isinstance(m, ResultMessage):
-                    result = m
-            if self.turn == "submit":
-                raise End("done")
-            if result is None:
-                raise End("fail", "crashed", "模型会话意外结束")
-            refused |= result.stop_reason == "refusal"
-            if refused:
-                raise End("fail", "model_refused", "模型拒绝执行")
-            if result.is_error:
-                raise classify(result.api_error_status,
-                               " ".join(dict.fromkeys([*texts, result.result or "", *(result.errors or [])])))
+            await self.turn_result(client, message)
             if self.turn == "ask":
                 answer = await kernel.answer(self.question)
                 message, reminders = f"人的答复：\n{answer}", 0
@@ -387,7 +412,11 @@ def _kill(process) -> None:
 
 async def execute(packet: dict, directory: Path | None, retries: int | None) -> int:
     logging.disable(logging.CRITICAL)  # 库的日志可能带请求内容
-    run = Run(packet)
+    if packet.get("profile") == FRONT and "draft" not in packet:
+        from .front import Front  # front 依赖本模块
+        run = Front(packet)
+    else:
+        run = Run(packet)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
 
@@ -415,9 +444,12 @@ async def execute(packet: dict, directory: Path | None, retries: int | None) -> 
                                run.draft)
                 return await _finish(run, kernel, stop)
             await run.watch_budget(kernel)
-            servers = tools.build(run, tools.Sandbox(http["sandbox"], packet["sandbox"]["id"]), kernel)
-            client = ClaudeSDKClient(run.options(base, servers, MemoryStore(http["memory"]), retries))
-            await _session(run, kernel, client)
+            try:
+                client = await run.client(base, http, kernel, retries)
+            except End as e:
+                run.end(e)
+            else:
+                await _session(run, kernel, client)
             return await _finish(run, kernel, stop)
     except Exception as e:
         print(run.scrub(f"harness 出错：{type(e).__name__}: {e}"), file=sys.stderr)

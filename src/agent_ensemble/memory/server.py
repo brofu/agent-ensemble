@@ -24,6 +24,7 @@ MAX_BODY = 32 << 20
 MAX_GRANT_TTL = 31536000
 MAX_KEY = {"project_key": 1024, "session_id": 256, "subpath": 1024}
 MAX_RUN_ID = 256
+MAX_PREVIOUS = 10000
 
 
 @dataclass(eq=False)
@@ -31,8 +32,12 @@ class Grant:
     digest: bytes
     expires_at: float
     run_id: str
+    previous: list[str] = field(default_factory=list)  # 同一任务以前的 Run，只能读
     revoked: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # 让 append 按到达顺序写入
+
+    def readable(self) -> list[str]:
+        return [*self.previous, self.run_id]
 
     def valid(self) -> bool:
         return not self.revoked and time.time() < self.expires_at
@@ -42,6 +47,15 @@ def _field(name: str, value: Any) -> str:
     if not isinstance(value, str) or not 0 < len(value) <= MAX_KEY[name]:
         raise ValueError(f"{name} 须为 1 到 {MAX_KEY[name]} 个字符的字符串")
     value.encode()  # 孤立代理项无法作为键保存
+    return value
+
+
+def _previous(value: Any, run_id: str) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_PREVIOUS \
+            or not all(isinstance(v, str) and 0 < len(v) <= MAX_RUN_ID and v != run_id for v in value):
+        raise ValueError(f"previous 须为不超过 {MAX_PREVIOUS} 个别的 Run 名")
+    for v in value:
+        v.encode()
     return value
 
 
@@ -102,7 +116,9 @@ class Service:
         if len(run_id) > MAX_RUN_ID:
             raise ValueError("run_id 过长")
         run_id.encode()
-        digest, expires = parse_grant(await json_body(request, {"token", "expires_at"}), self.admin)
+        body = await json_body(request, {"token", "expires_at"}, {"previous"})
+        previous = _previous(body.get("previous", []), run_id)
+        digest, expires = parse_grant(body, self.admin)
         now = time.time()
         if not now < expires <= now + MAX_GRANT_TTL:
             raise ValueError("过期时间须在当前时间之后，且不超过一年")
@@ -112,7 +128,7 @@ class Service:
                 raise ValueError("该 token 已登记给另一个 Run")
             self.revoke(other.run_id)
         self.revoke(run_id)
-        grant = self.grants[run_id] = self.tokens[digest] = Grant(digest, float(expires), run_id)
+        grant = self.grants[run_id] = self.tokens[digest] = Grant(digest, float(expires), run_id, previous)
         await self.db(lambda: None)  # 等正在提交的旧写入结束
         log.info("登记凭证 run=%s 到期=%s", run_id, grant.expires_at)
         return web.json_response({})
@@ -152,7 +168,7 @@ class Service:
 
     async def load(self, request: web.Request, grant: Grant) -> web.Response:
         key = _key((await json_body(request, {"key"}))["key"])
-        body = await self.db(self.store.load, grant.run_id, key)
+        body = await self.db(self.store.load, grant.readable(), key)
         if not grant.valid():  # 读到的内容在凭证失效后不再发出
             raise Revoked
         return _raw_json(body)
@@ -161,7 +177,7 @@ class Service:
         body = await json_body(request, {"project_key", "session_id"})
         project_key = _field("project_key", body["project_key"])
         session_id = _field("session_id", body["session_id"])
-        found = await self.db(self.store.subkeys, grant.run_id, project_key, session_id)
+        found = await self.db(self.store.subkeys, grant.readable(), project_key, session_id)
         if not grant.valid():
             raise Revoked
         return web.json_response({"subkeys": found})

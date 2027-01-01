@@ -200,6 +200,7 @@ class Memory(Service):
     def __init__(self):
         super().__init__()
         self.grants: dict[str, str] = {}
+        self.previous: dict[str, list | None] = {}  # 登记时带的以前的 Run，没带是 None
         self.log: list[tuple[str, str]] = []
 
     def app(self):
@@ -213,7 +214,9 @@ class Memory(Service):
         return app
 
     async def put_grant(self, request):
-        self.grants[request.match_info["run_id"]] = (await request.json())["token"]
+        body = await request.json()
+        self.grants[request.match_info["run_id"]] = body["token"]
+        self.previous[request.match_info["run_id"]] = body.get("previous")
         return web.json_response({})
 
     async def delete_grant(self, request):

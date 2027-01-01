@@ -69,8 +69,9 @@ class World:
         if exc[0]:
             print((self.home / "log").read_text()[-6000:])
 
-    async def up(self, name):
-        code = ["-c", "from agent_ensemble.cli import main; main()", "serve"] if name == "kernel" else ["-m", f"agent_ensemble.{name}"]
+    async def up(self, name, code=None):
+        code = code or (["-c", "from agent_ensemble.cli import main; main()", "serve"] if name == "kernel"
+                        else ["-m", f"agent_ensemble.{name}"])
         with open(self.home / "log", "ab") as log:
             self.procs[name] = await asyncio.create_subprocess_exec(
                 sys.executable, *code, env=self.env, stdout=log, stderr=log)

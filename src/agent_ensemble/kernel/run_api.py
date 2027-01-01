@@ -172,7 +172,9 @@ async def fail(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.
 @run_only
 async def budget(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
     task = dispatcher.kernel.task(live.task_id)
-    return web.json_response({k: task[k] for k in ("budget_micros", "spent_micros")})
+    # 前台的任务预算是 project 总预算，它自己能用的只有 cap
+    total = dispatcher.kernel.cap(live.task_id) if task["profile"] == FRONT else task["budget_micros"]
+    return web.json_response({"budget_micros": total, "spent_micros": task["spent_micros"]})
 
 
 # ---- 前台 ----

@@ -122,8 +122,14 @@ def _strings(value, name: str) -> list[str]:
     return [_check(item, str, name) for item in _check(value, list, name)]
 
 
-def build(run, sandbox: Sandbox, kernel: Kernel) -> dict:
-    """run 提供 turn（本轮已提交或提问）、lock、end()。"""
+def definer(run):
+    """工具的共同部分：排队、检查必填参数、把错误变成模型可读的文字。
+
+    run 提供 turn（本轮已提交或提问）、lock、end()、stopped()、scrub()。
+    """
+
+    def text(value: str, error: bool = False) -> dict:
+        return {"content": [{"type": "text", "text": run.scrub(value)}], "is_error": error}
 
     def define(name: str, description: str, required: dict, optional: dict | None = None):
         fields = {**required, **(optional or {})}
@@ -134,25 +140,29 @@ def build(run, sandbox: Sandbox, kernel: Kernel) -> dict:
             async def call(args: dict) -> dict:
                 async with run.lock:  # 并行调用排队，保证提交或提问之后没有别的操作
                     if run.turn or run.stopped():
-                        return _text("本轮已经结束，不再执行任何工具", True)
+                        return text("本轮已经结束，不再执行任何工具", True)
                     try:
                         if missing := set(required) - set(args):
                             raise ToolError(f"缺少参数：{', '.join(sorted(missing))}")
-                        return _text(await handler(args))
+                        return text(await handler(args))
                     except ToolError as e:
-                        return _text(str(e), True)
+                        return text(str(e), True)
                     except End as e:
                         run.end(e)
                         await asyncio.Event().wait()  # 不返回结果，模型没有下一步，由主流程收尾
                     except Exception as e:
-                        return _text(f"工具出错：{type(e).__name__}", True)
+                        return text(f"工具出错：{type(e).__name__}", True)
 
             return tool(name, description, schema, ToolAnnotations(maxResultSizeChars=100_000))(call)
 
         return wrap
 
-    def _text(text: str, error: bool = False) -> dict:
-        return {"content": [{"type": "text", "text": run.scrub(text)}], "is_error": error}
+    return define
+
+
+def build(run, sandbox: Sandbox, kernel: Kernel) -> dict:
+
+    define = definer(run)
 
     @define("bash", "在沙箱里执行命令，工作目录是 /workspace。timeout_s 默认 120，上限 600",
             {"command": "string"}, {"timeout_s": "number"})

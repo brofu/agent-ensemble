@@ -366,3 +366,52 @@ class Base:
 
     def post(self, path, **kw):
         return self.session.post(self.url + path, **kw)
+
+
+def test_previous_runs(tmp_path):
+    async def test(client):
+        async def register(run, **extra):
+            token = secrets.token_urlsafe(32)
+            r = await client.put(f"/v1/runs/{run}/grant", headers=auth(ADMIN),
+                                 json={"token": token, "expires_at": time.time() + 30, **extra})
+            return token, r.status
+
+        async def subkeys(token):
+            r = await client.post("/v1/session/subkeys", headers=auth(token), json=KEY)
+            return (await r.json())["subkeys"]
+
+        sub = KEY | {"subpath": "subagents/agent-a"}
+        (one, _), (two, _), (other, _) = [await register(run) for run in ("r1", "r2", "other")]
+        await append(client, one, [{"uuid": "a", "n": 1}, {"n": "无uuid"}])
+        await append(client, two, [{"uuid": "b", "n": 2}])
+        await append(client, one, [{"uuid": "c", "n": 3}])
+        await append(client, one, [{"uuid": "s"}], sub)
+        await append(client, other, [{"uuid": "x", "n": "别人的"}])
+        await append(client, other, [{"uuid": "y"}], KEY | {"subpath": "subagents/agent-other"})
+
+        three, status = await register("r3", previous=["r2", "r1", "没有这个"])
+        assert status == 200
+        old = [{"uuid": "a", "n": 1}, {"n": "无uuid"}, {"uuid": "b", "n": 2}, {"uuid": "c", "n": 3}]
+        assert await load(client, three) == old  # 按写入顺序合并，读不到没列出的
+        assert await subkeys(three) == ["subagents/agent-a"]
+        assert await load(client, three, sub) == [{"uuid": "s"}]
+
+        # 只能写到自己名下：重复的 uuid 读时取第一条，旧记录原样
+        await append(client, three, [{"uuid": "a", "n": "改写"}, {"uuid": "d", "n": 4}])
+        assert await load(client, three) == [*old, {"uuid": "d", "n": 4}]
+        assert [e["entry"]["n"] for e in (await page(client, "r1"))["entries"] if "n" in e["entry"]] == [1, "无uuid", 3]
+        assert len((await page(client, "r3"))["entries"]) == 2
+        assert await load(client, one) == [old[0], old[1], old[3]]
+
+        # 大量名单不撞变量上限
+        many, status = await register("r4", previous=[f"n{i}" for i in range(9998)] + ["r1", "r2"])
+        assert status == 200 and await load(client, many) == old
+        assert await subkeys(many) == ["subagents/agent-a"]
+
+        # 重新登记时不带就和原来一样
+        again, _ = await register("r3")
+        assert await load(client, again) == [{"uuid": "a", "n": "改写"}, {"uuid": "d", "n": 4}]
+        for bad in ("r1", [1], [""], ["x" * 257], ["r5"], ["\ud800"], ["a"] * 10001, None):
+            assert (await register("r5", previous=bad))[1] == 400, str(bad)[:40]
+
+    serve(test, tmp_path)

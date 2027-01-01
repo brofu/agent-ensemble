@@ -14,6 +14,7 @@ import os
 import secrets
 import shutil
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -32,6 +33,7 @@ log = logging.getLogger(__name__)
 MAX_LIFETIME = 364 * 86400
 DETAIL_LIMIT = 2000
 HISTORY_LIMIT = 4000
+MAX_PREVIOUS = 10000  # 记忆服务一次最多收这么多
 
 
 @dataclass
@@ -303,8 +305,8 @@ class Dispatcher:
         except (aiohttp.ClientError, ValueError) as e:
             raise ServiceError(f"连不上{label}（{type(e).__name__}）") from None
 
-    async def put_grant(self, path: str, service: str, token: str, expires_at: float) -> None:
-        await self.call(service, "PUT", path, body={"token": token, "expires_at": expires_at})
+    async def put_grant(self, path: str, service: str, token: str, expires_at: float, **extra: Any) -> None:
+        await self.call(service, "PUT", path, body={"token": token, "expires_at": expires_at, **extra})
 
     # ---- 盯着已有的 Run ----
 
@@ -712,20 +714,24 @@ class Dispatcher:
                     if not self._alive(live):
                         return
             step = "登记会话凭证"
+            front = task["profile"] == FRONT
+            # 前台接着原来的对话，要能读同一任务以前的 Run；别的任务从头重来
+            previous = {"previous": [self.name(r["id"]) for r in self.kernel.task(task["id"])["runs"]
+                                     if r["id"] != live.run_id][-MAX_PREVIOUS:]} if front else {}
             await self.put_grant(f"/v1/runs/{live.name}/grant", "memory",
-                                 live.session_token, live.expires_at)
+                                 live.session_token, live.expires_at, **previous)
             if not self._alive(live):
                 return
             step = "启用模型 key"
             run = self.kernel.run(live.run_id)
-            if task["profile"] == FRONT:
+            if front:
                 if not (cap := self.kernel.cap(task["id"])):
                     self._abort(live, Reason.BUDGET_EXHAUSTED, "project 预算已经全部分给子任务或花完")
                     return
                 live.cap = cap  # 先记下，启用期间子任务降低上限能看出来
                 task = {**task, "budget_micros": cap}
             await self.proxy.enable(task, (run["lead_model"], run["worker_model"]), lifetime)
-            live.keyed = task["profile"] == FRONT
+            live.keyed = front
             if not self._alive(live):
                 return
             step = "启动 harness"
@@ -733,13 +739,17 @@ class Dispatcher:
             packet = {
                 "run_id": live.name, "contract": task["contract"], "profile": task["profile"],
                 "lead_model": run["lead_model"], "worker_model": run["worker_model"],
-                "max_output_tokens": profile.max_output_tokens, "history": history,
-                "input": self.kernel.input(task["id"]) is not None,
+                "max_output_tokens": profile.max_output_tokens,
                 "model": {"url": config.harness_model_url, "key": live.model_key},
                 "kernel": {"url": config.harness_kernel_url, "token": live.kernel_token},
-                "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
-                            "token": live.sandbox_token} if profile.image else None,
                 "memory": {"url": config.harness_memory_url, "token": live.session_token}}
+            if front:  # 同一任务每次都接着同一个会话
+                packet["session"] = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                                   f"ens:{self.kernel.instance}:{task['id']}"))
+            else:
+                packet |= {"history": history, "input": self.kernel.input(task["id"]) is not None,
+                           "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
+                                       "token": live.sandbox_token}}
             started = await self.call(
                 "sandbox", "POST", "/v1/harnesses", timeout=config.create_timeout,
                 body={"run_id": live.name, "packet": packet, "max_lifetime_s": lifetime})

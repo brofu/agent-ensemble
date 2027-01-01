@@ -1,6 +1,6 @@
 """流式的假模型服务：按脚本返回工具调用、文本或错误，并记录每个请求。
 
-脚本是主 agent 和 worker 各一个步骤列表，每个带工具的请求取下一步：
+脚本是主 agent、worker 和前台各一个步骤列表，每个带工具的请求取下一步：
 ("bash", {...}) 调一个工具；[(...), (...)] 并行调几个；"文字" 结束本轮；
 Fail(状态码, 内容) 返回错误；REFUSE 返回 refusal；CUT 是超过输出上限被截断；Wait(秒, 步骤) 先等一会。
 步骤用完后回文字 "done"。
@@ -21,7 +21,8 @@ CUT = object()
 
 SHORT = {"bash": "mcp__sandbox__bash", "read_file": "mcp__sandbox__read_file",
          "write_file": "mcp__sandbox__write_file", "edit_file": "mcp__sandbox__edit_file",
-         "submit": "mcp__kernel__submit", "ask": "mcp__kernel__ask"}
+         "submit": "mcp__kernel__submit", "ask": "mcp__kernel__ask",
+         **{n: f"mcp__front__{n}" for n in ("propose_task", "list_tasks", "read_task", "suggest_change")}}
 
 
 def blocks(message):
@@ -34,8 +35,8 @@ def text_of(value):
 
 
 class Model:
-    def __init__(self, lead=(), worker=()):
-        self.steps = {"lead": list(lead), "worker": list(worker)}
+    def __init__(self, lead=(), worker=(), front=()):
+        self.steps = {"lead": list(lead), "worker": list(worker), "front": list(front)}
         self.requests = []  # {"who", "body", "headers"}
         self.count = 0
         self.usage = {"input_tokens": 10, "output_tokens": 5}  # 每个回复上报的用量，决定花费
@@ -69,7 +70,8 @@ class Model:
     async def messages(self, request):
         body = await request.json()
         tools = [t["name"] for t in body.get("tools", [])]
-        who = "other" if not tools else "lead" if "mcp__kernel__submit" in tools else "worker"
+        who = "other" if not tools else "lead" if "mcp__kernel__submit" in tools \
+            else "front" if any(t.startswith("mcp__front__") for t in tools) else "worker"
         self.requests.append({"who": who, "body": body, "headers": dict(request.headers)})
         steps = self.steps.get(who)
         step = steps.pop(0) if steps else "done"

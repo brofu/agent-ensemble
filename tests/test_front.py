@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import sqlite3
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from agent_ensemble import gateway
+from agent_ensemble.harness.run import load_packet
 from agent_ensemble.kernel import server
 from agent_ensemble.kernel import store as storing
 from agent_ensemble.kernel.dispatcher import Config
@@ -491,7 +493,8 @@ def test_front_runs_without_a_sandbox_and_talks(tmp_path):
             assert w.d.waiting_for(w.task(root)) == "等你发消息"
             h, run_id = await w.front(root)
             packet = h.packet
-            assert packet["sandbox"] is None and packet["profile"] == "front" and packet["history"] == []
+            assert load_packet(json.dumps(packet).encode()) == packet and packet["profile"] == "front"
+            assert not {"sandbox", "input", "history"} & set(packet) and w.mem.previous[packet["run_id"]] == []
             assert packet["model"]["key"] == w.key(root) and w.cap_of(root) == 10
             assert not w.sb.bodies and not w.sb.boxes and packet["memory"]["token"]
             assert (await h.submit())[0] == 409
@@ -550,7 +553,9 @@ def test_idle_front_is_released_and_resumes_with_a_new_run(tmp_path):
             await w.until(lambda: w.kernel.run(first)["outcome"] == "released")
             await w.until(w.clean)
             assert w.task(root)["state"] == State.WAITING
+            session, name = h.packet["session"], h.packet["run_id"]
             h, second = await w.front(root, "又来了")
+            assert h.packet["session"] == session and w.mem.previous[h.packet["run_id"]] == [name]
             assert second != first and w.proxy.enabled() == [w.key(root)]
             assert [m["text"] for m in w.kernel.pending(root)] == ["又来了"]
 
@@ -625,6 +630,8 @@ def test_propose_lowers_the_cap_and_child_is_drafted(tmp_path):
             assert status == 200, body
             child = body["task_id"]
             assert w.cap_of(root) == 7 and w.task(root)["spent_micros"] == USD // 2
+            assert (await h.call("GET", "/v1/run/budget"))[1] == {
+                "budget_micros": 7 * USD, "spent_micros": USD // 2}
             await w.until(lambda: w.task(child)["contract_version"] == 2)
             assert notices(w.kernel, root) == [(child, "drafted")]
             assert w.kernel.messages(root)[-1]["data"]["questions"] == ["要不要音效？"]

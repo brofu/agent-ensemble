@@ -297,7 +297,7 @@ def test_version_4_database_is_upgraded(tmp_path):
     db.close()
     k = Kernel(path)
     assert k.task(1)["contract"]["goal"] == "旧任务" and k.task(1)["input"] is None
-    assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 7
 
 
 # ---- 内核加假沙箱 ----

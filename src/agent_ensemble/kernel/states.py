@@ -57,11 +57,12 @@ _ONE: dict[tuple[State, State], Actor] = {
     },
 }
 
-# 只给前台用的转移，适用哪些任务由内核限定：唤醒前台、人结束 project、撤销刚派生的子任务
+# 只给前台用的转移，适用哪些任务由内核限定：唤醒前台、人结束 project、撤销刚派生的子任务、代人答复子任务
 FRONT_ONLY = frozenset({
     (S.WAITING, S.READY, A.SCHEDULER),
     (S.WAITING, S.DONE, A.HUMAN),
     (S.PROPOSED, S.CANCELLED, A.SCHEDULER),
+    (S.WAITING, S.READY, A.RUN),
 })
 
 # 一个转移可以有多个触发者

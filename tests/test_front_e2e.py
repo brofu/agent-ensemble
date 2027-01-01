@@ -46,7 +46,7 @@ async def test_front_talks_again_after_release(w):
 
         async def replies(count):
             found = (await human("GET", f"/v1/projects/{root}/messages"))["messages"]
-            texts = [m["text"] for m in found if m["role"] == "front"]
+            texts = [m["text"] for m in found if m["sender"] == "front"]
             return texts if len(texts) >= count else None
 
         async def released():

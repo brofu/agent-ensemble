@@ -16,6 +16,9 @@ export function stateText(task) {
 
 export const badge = (task) => el("span", { class: `badge ${task.state}` }, stateText(task));
 
+export const waitingText = (task) =>
+  task.waiting_for === "等前台答复提问" ? "前台正在处理提问" : localize(task.waiting_for);
+
 // ---- 契约 ----
 
 function bullets(title, items) {
@@ -191,7 +194,7 @@ function answerCard(task, question, refresh) {
     el("label", {}, "你的答复", text),
     el("div", { class: "actions" },
       button("发送答复", async () => {
-        await api("POST", `/v1/tasks/${task.id}/answer`, { text: text.value });
+        await api("POST", `/v1/tasks/${task.id}/answer`, { text: text.value, question_id: question.id });
         refresh();
       }, { kind: "primary" }),
       cancelButton(task, refresh)));
@@ -220,8 +223,9 @@ function exhaustedCard(task, refresh) {
 /**
  * 这个任务现在要人做的决定，没有则 null。返回 reconcile 用的条目。
  * questions(task) 给出起草时的问题；drafted 记着本页起草得到的问题。
+ * 归前台处理的提问只在任务详情页（detail）给答复框。
  */
-export function decision(task, questions, refresh, drafted) {
+export function decision(task, questions, refresh, drafted, { detail = false } = {}) {
   const key = `decide-${task.id}`;
   if (task.state === "proposed") {
     const asked = drafted.get(`${task.id}:${task.contract_version}`) || questions(task);
@@ -236,7 +240,7 @@ export function decision(task, questions, refresh, drafted) {
   const run = checkedRun(task);
   if (run) return { key, sig: ["review", run.id], build: () => reviewCard(task, run, refresh) };
   const question = task.questions.find((q) => q.answer === null);
-  if (task.state === "waiting" && question) {
+  if (task.state === "waiting" && question && (detail || question.with === "human")) {
     return { key, sig: ["answer", question.id], build: () => answerCard(task, question, refresh) };
   }
   if (task.state === "failed" && task.reason === "budget_exhausted" && task.profile !== "front") {
@@ -336,7 +340,7 @@ function eventText(e) {
   if (e.kind === "state") {
     const move = `${e.from_state ? `${STATES[e.from_state]} → ` : ""}${STATES[e.to_state]}`;
     const why = d.reason ? `（${REASONS[d.reason] || d.reason}）` : "";
-    return move + why + (d.detail ? `：${localize(d.detail).slice(0, 500)}` : "");
+    return move + why + (d.by === "front" ? "（前台代答）" : "") + (d.detail ? `：${localize(d.detail).slice(0, 500)}` : "");
   }
   return "记录";
 }
@@ -351,6 +355,14 @@ function runView(task, run) {
     acceptanceView(task, run),
     // 等人判定的那次，产物已经在上面的卡片里
     run.delivery && run.id !== checkedRun(task)?.id ? deliveryView(task, run) : null);
+}
+
+/** 一个提问的答复，标明谁答的。 */
+function answerText(q, task) {
+  if (q.answer === null) return task.state === "waiting" && q.with === "front" ? "还没有答复，前台正在处理" : "还没有答复";
+  const who = q.answered_by === "front" ? "前台代答" : "你答复的";
+  const basis = q.basis ? `，依据你说的：“${q.basis.text}”` : "";
+  return `${q.answer}\n（${who}${basis}）`;
 }
 
 const section = (key, sig, title, ...body) => ({
@@ -373,22 +385,26 @@ export function taskPage(root, id, signal) {
     if (!started) { main.replaceChildren(); started = true; }
     const back = task.parent_id ? `#/p/${task.parent_id}` : "#/";
     const front = task.profile === "front";
-    const pending = decision(task, () => questions, refresh, drafted);
+    const pending = decision(task, () => questions, refresh, drafted, { detail: true });
+    const asked = task.state === "waiting" ? task.questions.find((q) => q.answer === null) : null;
     const ended = ["done", "cancelled", "failed"].includes(task.state);
     reconcile(main, [
       section("head", [task.state, task.reason, task.spent_micros, task.budget_micros, task.waiting_for], null,
         () => el("a", { href: back }, task.parent_id ? "← 回到 project" : "← 回到列表"),
         () => el("h1", {}, `任务 ${task.id}`, " ", badge(task)),
         () => el("p", {}, `预算 ${money(task.budget_micros)}，已花 ${money(task.spent_micros)}`,
-          task.waiting_for ? ` · 正在等：${localize(task.waiting_for)}` : ""),
+          task.waiting_for ? ` · 正在等：${waitingText(task)}` : ""),
         () => front ? el("p", {}, el("a", { href: `#/p/${task.id}` }, "打开对话")) : null),
+      ...(asked?.with === "front" ? [section("front", [asked.id], null,
+        () => el("p", { class: "muted" }, "前台正在处理提问。你也可以直接在下面答复，先到的算数。"))] : []),
+      // 归属从前台换到人时卡片不重建，正在输入的答复不丢
       ...(pending ? [pending] : []),
       ...(task.state === "failed" && !front && pending === null
         ? [section("reopen", [task.budget_micros, task.reason], "重开", () => reopenForm(task, refresh))] : []),
       section("contract", [task.contract_version], "契约", () => contractView(task)),
       ...(task.questions.length ? [section("questions", task.questions, "提问和答复", () =>
         el("dl", {}, task.questions.map((q) => [el("dt", { class: "pre" }, q.question),
-          el("dd", { class: "pre" }, q.answer ?? "还没有答复")])))] : []),
+          el("dd", { class: "pre" }, answerText(q, task))])))] : []),
       ...task.runs.slice().reverse().map((run) => ({
         key: `run-${run.id}`,
         sig: [run.outcome, task.events.filter((e) => e.run_id === run.id && e.data.results).length,
@@ -402,12 +418,14 @@ export function taskPage(root, id, signal) {
       ...(!ended && !pending && !front
         ? [section("cancel", [], null, () => el("div", { class: "actions" }, cancelButton(task, refresh)))] : []),
     ]);
+    // 还归前台的提问不算“等你决定”
+    if (asked) main.querySelector(`[data-key="decide-${task.id}"]`)?.classList.toggle("decide", asked.with === "human");
   }, 3000, signal);
 }
 
 /** 前台的系统消息里带着起草时的问题；之后契约又改过就作废。 */
 export function draftQuestions(messages, task) {
-  const note = messages.findLast((m) => m.role === "system" && m.data.kind === "drafted" && m.data.task_id === task.id);
+  const note = messages.findLast((m) => m.sender === "system" && m.data.kind === "drafted" && m.data.task_id === task.id);
   const saved = task.events.findLast((e) => e.kind === "contract");
   return note && (!saved || note.at >= saved.at) ? note.data.questions : [];
 }

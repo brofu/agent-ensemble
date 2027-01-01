@@ -3,7 +3,7 @@ import {
   PROFILES, api, button, confirmBox, dollars, el, localize, markdown, money, poll, reconcile, time,
 } from "./ui.js";
 import { dashboardPage } from "./dashboard.js";
-import { badge, decision, draftQuestions, taskPage } from "./task.js";
+import { badge, decision, draftQuestions, taskPage, waitingText } from "./task.js";
 
 const app = document.getElementById("app");
 const goalLine = (goal) => goal.trim().split("\n")[0].slice(0, 80);
@@ -22,7 +22,7 @@ function projectState(task) {
 const taskRow = (t) => el("li", {},
   el("a", { href: `#/t/${t.id}` }, `任务 ${t.id} · ${goalLine(t.goal ?? t.contract.goal)}`),
   el("span", { class: "meta" }, badge(t), ` ${PROFILES[t.profile]} · ${money(t.spent_micros)} / ${money(t.budget_micros)}`,
-    t.waiting_for ? ` · ${localize(t.waiting_for)}` : ""));
+    t.waiting_for ? ` · ${waitingText(t)}` : ""));
 
 // ---- 列表 ----
 
@@ -67,17 +67,30 @@ function chat(id, signal, onMessage) {
   const text = el("textarea", { rows: "2", "aria-label": "消息", placeholder: "输入消息，Enter 发送，Shift+Enter 换行" });
   const seen = new Map();  // 编号 -> 节点
   const messages = [];
+  const said = new Map();  // 编号 -> 原文，代答时引用
 
   const near = () => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const taskLink = (m) => el("a", { href: `#/t/${m.task_id}` }, "查看任务");
   const bubble = (m) => {
-    if (m.role === "system") {
+    if (m.kind === "question") {
+      return el("div", { class: "msg question" }, el("strong", {}, `任务 ${m.task_id} 的提问`),
+        el("div", { class: "pre" }, m.text), taskLink(m));
+    }
+    if (m.kind === "answer") {
+      const basis = said.get(m.data.basis);
+      return el("div", { class: "msg answer" },
+        el("strong", {}, m.sender === "front" ? `前台代答（任务 ${m.task_id}）` : `你答复了任务 ${m.task_id}`),
+        el("div", { class: "pre" }, m.text),
+        basis === undefined ? null : el("div", { class: "pre muted" }, `依据你说的：“${basis}”`), taskLink(m));
+    }
+    if (m.sender === "system") {
       return el("div", { class: "msg system" }, el("span", {}, localize(m.text)),
         m.data.error ? el("span", {}, `：${localize(m.data.error)}`) : "",
         m.data.task_id ? el("a", { href: `#/t/${m.data.task_id}` }, "查看任务") : "");
     }
-    return el("div", { class: `msg ${m.role}` },
-      el("span", { class: "sr" }, m.role === "human" ? "你：" : "前台："),
-      m.role === "front" ? markdown(m.text) : el("div", { class: "pre" }, m.text));
+    return el("div", { class: `msg ${m.sender}` },
+      el("span", { class: "sr" }, m.sender === "human" ? "你：" : "前台："),
+      m.sender === "front" ? markdown(m.text) : el("div", { class: "pre" }, m.text));
   };
   // 已确认的消息按编号排，还在发送的排在最后
   const place = (node, number) => {
@@ -86,6 +99,7 @@ function chat(id, signal, onMessage) {
     log.insertBefore(node, after || null);
   };
   const add = (m) => {
+    said.set(m.id, m.text);
     if (seen.has(m.id)) return;
     const stick = near();
     const node = bubble(m);
@@ -100,7 +114,7 @@ function chat(id, signal, onMessage) {
     const value = text.value;
     if (!value.trim() || sending) return;
     sending = true;
-    const pending = bubble({ role: "human", text: value });
+    const pending = bubble({ sender: "human", kind: "chat", text: value });
     pending.classList.add("pending");
     log.append(pending);
     log.scrollTop = log.scrollHeight;
@@ -108,6 +122,7 @@ function chat(id, signal, onMessage) {
     try {
       const { id: number } = await api("POST", `/v1/projects/${id}/messages`, { text: value });
       pending.classList.remove("pending");
+      said.set(number, value);
       if (seen.has(number)) pending.remove();  // 长轮询先到了
       else { seen.set(number, pending); place(pending, number); }
       onMessage();

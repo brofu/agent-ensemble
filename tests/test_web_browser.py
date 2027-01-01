@@ -212,6 +212,43 @@ def test_preview_is_isolated(tmp_path):
     asyncio.run(asyncio.wait_for(main(), 90))
 
 
+def test_questions_and_proxy_answers(tmp_path, monkeypatch):
+    async def idle(self):
+        pass
+
+    # 这里只看页面怎么显示：不开 Run，记录由测试自己写
+    monkeypatch.setattr(dispatching.Dispatcher, "_schedule", idle)
+
+    async def main():
+        async with stack(tmp_path) as s:
+            k = s.kernel
+            root = k.create_chat("分隔符", 10 * USD)
+            said = k.message(root, "分隔符用逗号 " + PAYLOAD)
+            front = k.start_run(root)
+            child = k.propose(front, "写导出", "coding", USD)
+            k.approve(child, k.set_contract(child, {"goal": "g", "acceptance": [
+                {"id": "h", "kind": "human", "description": "可以"}]}))
+            k.reply(front, "好的", said)
+            run = k.start_run(child)
+            question = k.ask(run, "用什么分隔？" + PAYLOAD)
+            assert child == 2
+
+            async def act(what):
+                if what == "front_answers":
+                    turn = k.start_run(root)
+                    k.answer_for(turn, child, question, "逗号 " + PAYLOAD, said)
+                    k.reply(turn, "按你说的答了", k.pending(root)[-1]["id"])
+                else:
+                    assert k.start_run(child) == run
+                    k.ask(run, "第二问")
+                    k.reply(k.start_run(root), "你看呢？", k.pending(root)[-1]["id"])
+
+            await s.browse("answers", act, TASK=root)
+            assert [q["answered_by"] for q in k.task(child)["questions"]] == ["front", "human"]
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
 def test_dashboard(tmp_path):
     async def main():
         kernel = Kernel(tmp_path / "kernel.db")

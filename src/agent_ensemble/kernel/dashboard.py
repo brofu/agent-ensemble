@@ -54,7 +54,8 @@ def rows(kernel: Kernel, tenant: str, root: int | None = None) -> list[dict[str,
     for r in db.execute("SELECT task_id, lead_model, worker_model, started_at, ended_at FROM runs"
                         f" WHERE task_id IN ({ids}) ORDER BY id", args):
         runs.setdefault(r["task_id"], []).append(dict(r))
-    said = dict(db.execute(f"SELECT task_id, max(at) FROM messages WHERE task_id IN ({ids}) GROUP BY task_id",
+    said = dict(db.execute(f"SELECT conversation, max(at) FROM messages WHERE conversation IN ({ids})"
+                           " GROUP BY conversation",
                            args).fetchall())
     now = datetime.now(UTC).isoformat(timespec="milliseconds")
     found = []

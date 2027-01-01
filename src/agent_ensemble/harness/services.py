@@ -72,7 +72,7 @@ class Kernel:
         return status, body
 
     async def _poll(self, path: str, params: dict, field: str, ready, what: str):
-        """长轮询到 body[field] 可用为止，网络和服务端错误退避后重来。"""
+        """长轮询到 body[field] 可用为止，返回 body，网络和服务端错误退避后重来。"""
         delay = 0.2
         while True:
             try:
@@ -81,7 +81,7 @@ class Kernel:
                 status, body = 503, {}
             if status == 200:
                 if ready(body.get(field)):
-                    return body[field]
+                    return body
                 delay = 0.2
                 if field in body:  # 内核没有挂住请求时也不空转
                     await asyncio.sleep(delay)
@@ -91,14 +91,16 @@ class Kernel:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
-    async def answer(self, question_id: int) -> str:
-        return await self._poll("/v1/run/answer", {"question_id": str(question_id)}, "answer",
+    async def answer(self, question_id: int) -> tuple[str, bool]:
+        """答复，以及是不是前台代答的。"""
+        body = await self._poll("/v1/run/answer", {"question_id": str(question_id)}, "answer",
                                 lambda v: isinstance(v, str), "查询答复")
+        return body["answer"], body.get("answered_by") == "front"
 
     async def messages(self) -> list[dict]:
         """前台还没处理的消息，没有就一直等。"""
-        return await self._poll("/v1/run/messages", {}, "messages",
-                                lambda v: isinstance(v, list) and bool(v), "查询消息")
+        return (await self._poll("/v1/run/messages", {}, "messages",
+                                 lambda v: isinstance(v, list) and bool(v), "查询消息"))["messages"]
 
     async def reply(self, text: str, upto: int) -> None:
         delay, unsure = 0.2, False  # unsure：之前有一次可能已经生效

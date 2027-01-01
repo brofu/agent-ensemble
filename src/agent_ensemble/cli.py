@@ -209,6 +209,15 @@ def show_contract(t: dict[str, Any], *, files: bool = False) -> None:
     print(f"契约第 {t['contract_version']} 版", *contract_lines(t["contract"], files), sep="\n")
 
 
+def answered(q: dict[str, Any], state: str) -> str:
+    if q["answer"] is None:
+        return "前台正在处理（也可以用 ens answer 直接答复）" if state == "waiting" and q["with"] == "front" else "等待你答复"
+    if q["answered_by"] != "front":
+        return q["answer"]
+    basis = f"，依据你说的：{q['basis']['text'][:200]}" if q["basis"] else ""
+    return f"{q['answer']}\n（前台代答{basis}）"
+
+
 def show(t: dict[str, Any]) -> None:
     print(line(t))
     if t.get("waiting_for"):
@@ -218,7 +227,7 @@ def show(t: dict[str, Any]) -> None:
         print(f"  带入的项目：{record['files']} 个文件，{size(record['size'])}，sha256 {record['sha256'][:12]}")
     show_contract(t)
     for q in t["questions"]:
-        print(f"  提问：{indent(q['question'])}\n  答复：{indent(q['answer'] or '等待你答复')}")
+        print(f"  提问：{indent(q['question'])}\n  答复：{indent(answered(q, t['state']))}")
     for r in t["runs"]:
         reason = f"（{r['reason']}）" if r["reason"] else ""
         print(f"  Run {r['id']}：主模型 {r['lead_model']}，干活模型 {r['worker_model']}，"
@@ -254,6 +263,8 @@ def show(t: dict[str, Any]) -> None:
             old = f"{STATE_NAMES[e['from_state']]} -> " if e["from_state"] else ""
             why = f"（{e['data']['reason']}）" if e["data"].get("reason") else ""
             what = f"{old}{STATE_NAMES[e['to_state']]}{why}"
+            if e["data"].get("by") == "front":
+                what += "（前台代答）"
             if detail := e["data"].get("detail"):
                 what += f"：{detail[:200]}"
         print(f"  {e['at'][:19].replace('T', ' ')} UTC  {e['actor']:<9} {what}")

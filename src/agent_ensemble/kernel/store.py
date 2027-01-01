@@ -5,8 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 6  # 表结构版本，记在 PRAGMA user_version
-UPGRADABLE = (4, 5)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上
+VERSION = 7  # 表结构版本，记在 PRAGMA user_version
+UPGRADABLE = (4, 5, 6)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上，消息和提问搬进新表
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -55,23 +55,22 @@ CREATE TABLE IF NOT EXISTS inputs (  -- 任务带入的已有项目，归档在 
     context TEXT NOT NULL      -- 起草时要给模型看的文件，JSON 列表
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON runs(task_id) WHERE ended_at IS NULL;
-CREATE TABLE IF NOT EXISTS questions (
+CREATE TABLE IF NOT EXISTS messages (  -- 消息板（board.py）：对话、通知、提问和答复
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
-    run_id INTEGER NOT NULL REFERENCES runs(id),
-    question TEXT NOT NULL,
-    answer TEXT
-);
-CREATE TABLE IF NOT EXISTS messages (  -- 前台根任务上的对话
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    conversation INTEGER NOT NULL REFERENCES tasks(id),  -- 前台根任务；没有前台的任务用它自己
+    task_id INTEGER NOT NULL REFERENCES tasks(id),       -- 关于哪个任务
     run_id INTEGER REFERENCES runs(id),
-    role TEXT NOT NULL CHECK (role IN ('human', 'front', 'system')),
+    sender TEXT NOT NULL CHECK (sender IN ('human', 'front', 'task', 'system')),
+    kind TEXT NOT NULL CHECK (kind IN ('chat', 'notice', 'question', 'answer')),
+    reply_to INTEGER REFERENCES messages(id),
     text TEXT NOT NULL,
     data TEXT NOT NULL,
     upto INTEGER,          -- 前台回复处理到哪一条
     at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation, id);
+CREATE INDEX IF NOT EXISTS messages_task ON messages(task_id, kind);
+CREATE UNIQUE INDEX IF NOT EXISTS one_answer ON messages(reply_to) WHERE kind = 'answer';
 CREATE TRIGGER IF NOT EXISTS messages_no_update BEFORE UPDATE ON messages
 BEGIN SELECT RAISE(ABORT, 'messages are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages
@@ -95,6 +94,47 @@ CREATE TRIGGER IF NOT EXISTS runs_final BEFORE UPDATE ON runs WHEN OLD.ended_at 
 BEGIN SELECT RAISE(ABORT, 'ended runs are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS runs_no_delete BEFORE DELETE ON runs
 BEGIN SELECT RAISE(ABORT, 'runs are kept forever'); END;
+"""
+
+
+# 版本 6 及以前：messages 只有前台对话，提问单独在 questions 表。旧表先改名让出名字
+SET_ASIDE = """
+DROP TRIGGER messages_no_update;
+DROP TRIGGER messages_no_delete;
+ALTER TABLE messages RENAME TO old_messages;
+"""
+# 旧消息的编号不变（upto 和事件引用它）
+MOVE_MESSAGES = """
+INSERT INTO messages(id, conversation, task_id, run_id, sender, kind, text, data, upto, at)
+SELECT id, task_id, CASE WHEN role = 'system' THEN coalesce(json_extract(data, '$.task_id'), task_id) ELSE task_id END,
+       run_id, role, CASE WHEN role = 'system' THEN 'notice' ELSE 'chat' END, text, data, upto, at
+FROM old_messages ORDER BY id;
+DROP TABLE old_messages;
+"""
+# 旧提问排在旧消息之后（新编号 = 旧消息最大编号 + 旧提问编号），标上 migrated，前台不当新消息处理。
+# 时间取事件里的：一个 Run 的第几个提问对应它第几次进入等待，答复是那之后第一次离开等待
+MOVE_QUESTIONS = """
+CREATE TEMP TABLE moved AS
+SELECT q.id AS old_id, (SELECT coalesce(max(id), 0) FROM messages) + q.id AS id,
+       CASE WHEN p.profile = 'front' THEN p.id ELSE t.id END AS conversation,
+       q.task_id, q.run_id, q.question, q.answer, r.started_at,
+       (SELECT e.id FROM (SELECT id, run_id, row_number() OVER (PARTITION BY run_id ORDER BY id) AS n
+                          FROM events WHERE kind = 'state' AND to_state = 'waiting') e
+        WHERE e.run_id = q.run_id
+              AND e.n = (SELECT count(*) FROM questions o WHERE o.run_id = q.run_id AND o.id <= q.id)) AS asked
+FROM questions q JOIN tasks t ON t.id = q.task_id JOIN runs r ON r.id = q.run_id
+LEFT JOIN tasks p ON p.id = t.parent_id;
+INSERT INTO messages(id, conversation, task_id, run_id, sender, kind, text, data, at)
+SELECT id, conversation, task_id, run_id, 'task', 'question', question, '{"migrated": true}',
+       coalesce((SELECT at FROM events WHERE id = asked), started_at)
+FROM moved ORDER BY id;
+INSERT INTO messages(conversation, task_id, sender, kind, reply_to, text, data, at)
+SELECT conversation, task_id, 'human', 'answer', id, answer, '{}',
+       coalesce((SELECT e.at FROM events e WHERE e.task_id = moved.task_id AND e.id > moved.asked
+                 AND e.from_state = 'waiting' AND e.to_state = 'ready' ORDER BY e.id LIMIT 1), started_at)
+FROM moved WHERE answer IS NOT NULL ORDER BY id;
+DROP TABLE moved;
+DROP TABLE questions;
 """
 
 
@@ -127,9 +167,16 @@ class Store:
         columns = [r["name"] for r in self.db.execute("PRAGMA table_info(projects)")]
         upgrade = "ALTER TABLE projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';" \
             if columns and "tenant_id" not in columns else ""
-        # 升级、建表和写版本号放在同一事务里，中途失败旧库原样不动
+        move = ""
+        if "role" in [r["name"] for r in self.db.execute("PRAGMA table_info(messages)")]:
+            upgrade += SET_ASIDE
+            move = MOVE_MESSAGES
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'questions'").fetchone():
+            move += MOVE_QUESTIONS
+        # 升级、建表、搬数据和写版本号放在同一事务里，中途失败旧库原样不动
         try:
-            self.db.executescript(f"BEGIN IMMEDIATE;{upgrade}{SCHEMA}PRAGMA user_version = {VERSION};COMMIT;")
+            self.db.executescript(
+                f"BEGIN IMMEDIATE;{upgrade}{SCHEMA}{move}PRAGMA user_version = {VERSION};COMMIT;")
         except BaseException:
             self.db.close()  # 未提交的事务随连接关闭回滚
             raise

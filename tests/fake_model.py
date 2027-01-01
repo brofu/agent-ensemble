@@ -22,7 +22,8 @@ CUT = object()
 SHORT = {"bash": "mcp__sandbox__bash", "read_file": "mcp__sandbox__read_file",
          "write_file": "mcp__sandbox__write_file", "edit_file": "mcp__sandbox__edit_file",
          "submit": "mcp__kernel__submit", "ask": "mcp__kernel__ask",
-         **{n: f"mcp__front__{n}" for n in ("propose_task", "list_tasks", "read_task", "suggest_change")}}
+         **{n: f"mcp__front__{n}" for n in (
+             "propose_task", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}}
 
 
 def blocks(message):

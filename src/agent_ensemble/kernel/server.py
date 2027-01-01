@@ -222,7 +222,8 @@ async def approve(request: web.Request) -> web.Response:
 @routes.post(TASK + "/answer")
 async def answer(request: web.Request) -> web.Response:
     kernel, task_id = _target(request)
-    kernel.answer(task_id, (await _body(request, {"text"}))["text"])
+    body = await _body(request, {"text"}, {"question_id"})
+    kernel.answer(task_id, body["text"], body.get("question_id"))
     return _task(request, task_id)
 
 

@@ -10,12 +10,9 @@ import hashlib
 import hmac
 import json
 import mimetypes
-import os
 import posixpath
 import re
 import secrets
-import stat
-import tarfile
 import time
 from pathlib import Path
 from typing import Any
@@ -23,12 +20,12 @@ from urllib.parse import quote
 
 from aiohttp import web
 
+from .artifacts import Artifacts
 from .kernel import Kernel, NotFound
 
 SESSION_S = 7 * 86400
 CODE_S = 60
 PREVIEW_S = 3600
-MAX_FILE = 100 << 20  # 单个文件在线读取的上限
 MAX_LISTED = 5000
 STATIC = Path(__file__).resolve().parent.parent / "web"
 ASSETS = {"app.js": "text/javascript", "ui.js": "text/javascript", "task.js": "text/javascript",
@@ -66,72 +63,11 @@ def _live(table: dict, key: str) -> Any:
 
 class Web:
     def __init__(self, kernel: Kernel, artifacts: Path) -> None:
-        self.kernel, self.artifacts = kernel, artifacts
+        self.kernel = kernel
         self.codes: dict[str, tuple[float, str]] = {}  # 登录码哈希 -> (到期, 租户)
         self.sessions: dict[str, tuple[float, str]] = {}  # 会话哈希 -> (到期, 租户)
         self.previews: dict[str, tuple[float, int, list[dict]]] = {}  # 链接里的随机串 -> (到期, Run, 清单)
-        self.indexes: dict[Path, tuple[tuple, dict[str, tuple[int, int]]]] = {}  # 归档 -> (指纹, 文件位置)
-
-    # ---- 产物：按内核记录的清单读归档 ----
-
-    def _open(self, run_id: int, item: dict) -> tuple[Any, dict[str, tuple[int, int]]]:
-        """打开一个产物归档并核对哈希，返回文件对象和其中普通文件的 {相对 /workspace 的路径: (偏移, 长度)}。"""
-        path = self.artifacts / f"run-{int(run_id)}" / posixpath.basename(item["file"])
-        try:
-            f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-        except OSError:
-            raise NotFound("读不到产物文件") from None
-        try:
-            s = os.fstat(f.fileno())
-            if not stat.S_ISREG(s.st_mode):
-                raise NotFound("读不到产物文件")
-            mark = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, item["sha256"])
-            if (cached := self.indexes.get(path)) and cached[0] == mark:
-                return f, cached[1]
-            if hashlib.file_digest(f, "sha256").hexdigest() != item["sha256"]:
-                raise NotFound("产物文件与交付记录不一致")
-            base = posixpath.relpath(item["path"], "/workspace")
-            if not item.get("dir"):
-                base = posixpath.dirname(base)
-            found: dict[str, tuple[int, int]] = {}
-            f.seek(0)
-            with tarfile.open(fileobj=f, mode="r:") as tar:
-                for m in tar:
-                    name = posixpath.normpath(posixpath.join(base, m.name))
-                    if m.name.startswith("/") or ".." in m.name.split("/"):
-                        continue
-                    found.pop(name, None)  # 同名时以后面的为准
-                    if m.isreg() and m.sparse is None and name.isprintable():
-                        found[name] = (m.offset_data, m.size)
-            self.indexes[path] = (mark, found)
-            return f, found
-        except tarfile.TarError:
-            f.close()
-            raise NotFound("产物归档损坏") from None
-        except BaseException:
-            f.close()
-            raise
-
-    def listing(self, run_id: int, artifacts: list[dict]) -> dict[str, int]:
-        found: dict[str, int] = {}
-        for item in artifacts:
-            f, files = self._open(run_id, item)
-            f.close()
-            found |= {name: size for name, (_, size) in files.items()}
-        return found
-
-    def read(self, run_id: int, artifacts: list[dict], name: str) -> bytes | None:
-        """清单里没有这个路径返回 None。"""
-        for item in reversed(artifacts):
-            f, files = self._open(run_id, item)
-            with f:
-                if name in files:
-                    offset, size = files[name]
-                    if size > MAX_FILE:
-                        raise ValueError(f"文件超过 {MAX_FILE >> 20} MiB，请在本机用 ens fetch 取")
-                    f.seek(offset)
-                    return f.read(size)
-        return None
+        self.files = Artifacts(artifacts)
 
     def delivery(self, tenant: str, task_id: int, run_id: int) -> list[dict]:
         self.kernel.owned(tenant, task_id)
@@ -265,7 +201,7 @@ def _delivery(request: web.Request) -> tuple[Web, int, list[dict]]:
 @routes.get(RUN + "/files")
 async def list_files(request: web.Request) -> web.Response:
     state, run_id, artifacts = _delivery(request)
-    found = await asyncio.to_thread(state.listing, run_id, artifacts)
+    found = await asyncio.to_thread(state.files.listing, run_id, artifacts)
     files = [{"path": path, "size": found[path]} for path in sorted(found)]
     return web.json_response({"files": files[:MAX_LISTED], "total": len(files)})
 
@@ -274,7 +210,7 @@ async def list_files(request: web.Request) -> web.Response:
 async def get_file(request: web.Request) -> web.Response:
     state, run_id, artifacts = _delivery(request)
     name = request.match_info["path"]
-    if (data := await asyncio.to_thread(state.read, run_id, artifacts, name)) is None:
+    if (data := await asyncio.to_thread(state.files.read, run_id, artifacts, name)) is None:
         raise NotFound("交付里没有这个文件")
     return web.Response(body=data, content_type="application/octet-stream", headers={
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(posixpath.basename(name), safe='')}"})
@@ -288,7 +224,7 @@ async def new_preview(request: web.Request) -> web.Response:
     except json.JSONDecodeError:
         raise ValueError("请求内容不是合法的 JSON") from None
     state, run_id, artifacts = _delivery(request)
-    found = await asyncio.to_thread(state.listing, run_id, artifacts)
+    found = await asyncio.to_thread(state.files.listing, run_id, artifacts)
     # index.html 和层级浅的排前面
     pages = sorted((p for p in found if p.lower().endswith((".html", ".htm"))),
                    key=lambda p: (posixpath.basename(p).lower() != "index.html", p.count("/"), p))
@@ -316,8 +252,8 @@ async def preview(request: web.Request) -> web.Response:
         "Content-Security-Policy": f"sandbox allow-scripts allow-pointer-lock; default-src {source} "
                                    f"'unsafe-inline' data: blob:; connect-src {source}; form-action 'none'",
         "Access-Control-Allow-Origin": "*"}
-    if (data := await asyncio.to_thread(state.read, run_id, artifacts, path)) is None:
-        if f"{path}/index.html" in await asyncio.to_thread(state.listing, run_id, artifacts):
+    if (data := await asyncio.to_thread(state.files.read, run_id, artifacts, path)) is None:
+        if f"{path}/index.html" in await asyncio.to_thread(state.files.listing, run_id, artifacts):
             raise web.HTTPFound(f"/preview/{token}/{quote(path)}/", headers=headers)
         return web.Response(status=404, text="交付里没有这个文件", headers=headers)
     suffix = posixpath.splitext(path)[1].lower()

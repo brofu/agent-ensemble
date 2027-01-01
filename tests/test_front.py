@@ -13,7 +13,6 @@ from aiohttp.test_utils import TestServer
 from agent_ensemble import gateway
 from agent_ensemble.harness.run import load_packet
 from agent_ensemble.kernel import server
-from agent_ensemble.kernel import store as storing
 from agent_ensemble.kernel.dispatcher import Config
 from agent_ensemble.kernel.kernel import Conflict, Kernel, NotFound
 from agent_ensemble.kernel.proxy import Proxy as Client
@@ -55,53 +54,14 @@ def state(k, task):
 
 
 def notices(k, root):
-    return [(m["data"]["task_id"], m["data"]["kind"]) for m in k.messages(root) if m["role"] == "system"]
+    return [(m["data"]["task_id"], m["data"]["kind"]) for m in k.messages(root) if m["sender"] == "system"]
 
 
 def approve(k, task, contract=HUMAN_ONLY):
     k.approve(task, k.set_contract(task, contract))
 
 
-# ---- 库 ----
-
-
-def make_v5(path):
-    """v6 只比 v5 多一张 messages 表和 projects.tenant_id。"""
-    k = Kernel(path)
-    task = k.create_project("旧任务", USD)
-    approve(k, task)
-    k.start_run(task)
-    k.store.close()
-    db = sqlite3.connect(path)
-    db.executescript("DROP TRIGGER messages_no_update; DROP TRIGGER messages_no_delete; DROP TABLE messages;"
-                     "ALTER TABLE projects DROP COLUMN tenant_id; PRAGMA user_version = 5;")
-    db.close()
-    return task
-
-
-def dump(path):
-    db = sqlite3.connect(path)
-    try:
-        return db.execute("PRAGMA user_version").fetchone()[0], list(db.iterdump())
-    finally:
-        db.close()
-
-
-def test_version_5_database_is_upgraded_atomically(tmp_path, monkeypatch):
-    path = tmp_path / "k.db"
-    task = make_v5(path)
-    before = dump(path)
-    monkeypatch.setattr(storing, "SCHEMA", storing.SCHEMA + "SELECT * FROM no_such_table;")
-    with pytest.raises(sqlite3.OperationalError):
-        Kernel(path)
-    assert dump(path) == before and before[0] == 5
-    monkeypatch.undo()
-    for _ in range(2):  # 升级后能再次打开
-        k = Kernel(path)
-        assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 6
-        k.owned("local", task)
-        assert k.task(task)["runs"] and [t["id"] for t in k.tasks("local")] == [task]
-        k.store.close()
+# ---- 库（从旧版本升级见 test_board） ----
 
 
 def test_messages_are_append_only(k):
@@ -188,7 +148,7 @@ def test_messages_and_replies(k):
             k.reply(run_id, "x", upto)
     assert k.reply(run_id, "答二", second) is False
     assert state(k, root) == "waiting" and not k.pending(root) and not k.run(run_id)["ended_at"]
-    assert [m["role"] for m in k.messages(root)] == ["human", "human", "front", "front"]
+    assert [m["sender"] for m in k.messages(root)] == ["human", "human", "front", "front"]
     assert k.messages(root, after=second)[0]["upto"] == first
     with pytest.raises(Conflict):
         k.reply(run_id, "x", second)
@@ -326,9 +286,13 @@ def test_child_progress_wakes_the_front(k):
     woken("draft_failed", bad)
     k.approve(child, version)
     child_run = k.start_run(child)
-    k.ask(child_run, "问" * 3000)
-    assert len(k.messages(root)[-1]["data"]["question"]) < 2100 and "问问" not in k.messages(root)[-1]["text"]
-    woken("question")
+    before = notices(k, root)
+    question = k.ask(child_run, "问" * 3000)  # 提问本身进对话，不再另发通知
+    asked = k.messages(root)[-1]
+    assert (asked["id"], asked["sender"], asked["kind"], asked["task_id"]) == (question, "task", "question", child)
+    assert notices(k, root) == before and state(k, root) == "ready"
+    assert k.task(root)["events"][-1]["data"] == {"task_id": child, "kind": "question"}
+    answer_all(k, k.start_run(root), root)
     k.answer(child, "a")
     k.start_run(child)
     k.submit(child_run, {"summary": "s"})
@@ -503,7 +467,7 @@ def test_front_runs_without_a_sandbox_and_talks(tmp_path):
 
             status, body = await h.call("GET", "/v1/run/messages")
             assert status == 200 and [m["text"] for m in body["messages"]] == ["你好"]
-            assert set(body["messages"][0]) == {"id", "role", "text", "data", "at"}
+            assert set(body["messages"][0]) == {"id", "sender", "kind", "text", "data", "at"}
             w.say(root, "还有")
             upto = body["messages"][0]["id"]
             status, body = await h.call("POST", "/v1/run/reply",
@@ -659,7 +623,7 @@ def test_propose_lowers_the_cap_and_child_is_drafted(tmp_path):
             w.kernel.approve(child, w.kernel.set_contract(child, CHECKED))
             await w.state(child, State.RUNNING)
             child_run = w.kernel.open_runs()[-1]["id"]
-            w.kernel.ask(child_run, "哪种？")
+            asked = w.kernel.ask(child_run, "哪种？")
             w.kernel.answer(child, "甲")
             w.kernel.start_run(child)
             w.kernel.submit(child_run, {"summary": "好了", "known_issues": [], "artifacts": []})
@@ -667,7 +631,8 @@ def test_propose_lowers_the_cap_and_child_is_drafted(tmp_path):
             w.kernel.review(child, child_run, {"h": True})
             status, body = await h.call("GET", f"/v1/run/tasks/{child}")
             assert body["delivery"]["summary"] == "好了" and body["checks"]["results"] == {"p": True}
-            assert body["question"] == {"question": "哪种？", "answer": "甲"}
+            assert body["question"] == {"id": asked, "question": "哪种？", "answer": "甲", "answered_by": "human"}
+            assert body["files"] == {"files": [], "total": 0}
             await w.until(lambda: w.cap_of(root) == 10)  # 没花的钱退回来
 
     run(main())

@@ -36,7 +36,8 @@ TASK = {"id": 2, "goal": "写小游戏", "profile": "web", "state": "proposed", 
         "budget_micros": 2_500_000, "spent_micros": 10_000}
 DETAIL = {**TASK, "acceptance": [HUMAN_ITEM], "delivery": None, "checks": None, "question": None}
 PROPOSE = ("propose_task", {"goal": "写一个贪吃蛇", "profile": "web", "budget_usd": 2.5})
-FRONT_NAMES = {f"mcp__front__{n}" for n in ("propose_task", "list_tasks", "read_task", "suggest_change")}
+FRONT_NAMES = {f"mcp__front__{n}" for n in (
+    "propose_task", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}
 
 
 class Drop:
@@ -52,9 +53,10 @@ class FrontKernel(Kernel):
         self.until = 0  # 累计收到这么多条回复后结束 Run
         self.next_id = 0
 
-    def say(self, text="你好", role="human", data=None):
+    def say(self, text="你好", sender="human", data=None, kind="chat"):
         self.next_id += 1
-        self.inbox.append({"id": self.next_id, "role": role, "text": text, "data": data or {}, "at": "t"})
+        self.inbox.append({"id": self.next_id, "sender": sender, "kind": kind, "text": text, "data": data or {},
+                           "at": "t"})
 
     def app(self):
         app = web.Application()
@@ -190,10 +192,12 @@ def well_formed(messages):
 def test_one_turn_options_and_tools(tmp_path):
     w = FrontWorld(tmp_path, front=["先说清想要什么游戏？"], say=())
     w.kernel.say("做个游戏")
-    w.kernel.say("任务 2 起草好了", "system", {"task_id": 2})
+    w.kernel.say("任务 2 起草好了", "system", {"task_id": 2}, "notice")
+    w.kernel.say("用什么？", "task", {"task_id": 2, "question_id": 3}, "question")
+    w.kernel.replies["recent"] = [(200, {"messages": [{"id": 41, "text": "以前说过的话"}]})]
     go(w)
     assert w.code == 0 and w.out == b"" and not reasons(w), w.err
-    assert w.kernel.of("reply") == [{"text": "先说清想要什么游戏？", "upto": 2}]
+    assert w.kernel.of("reply") == [{"text": "先说清想要什么游戏？", "upto": 3}]
     assert w.kernel.of("messages")[0] == {"wait": "30"}
     (request,) = w.requests()
     body = request["body"]
@@ -202,8 +206,11 @@ def test_one_turn_options_and_tools(tmp_path):
     assert all(t in system for t in ("前台", "我的游戏", "总共 $10.0000，开始时已花 $1.0000", "不要重复提出"))
     sent = text_of(body["messages"][0]["content"])
     assert json.loads(sent[sent.index("[{"):sent.rindex("}]") + 2]) == [
-        {"from": "人", "text": "做个游戏", "data": {}},
-        {"from": "系统通知", "text": "任务 2 起草好了", "data": {"task_id": 2}}]
+        {"编号": 1, "from": "人", "text": "做个游戏", "data": {}},
+        {"编号": 2, "from": "系统通知", "text": "任务 2 起草好了", "data": {"task_id": 2}},
+        {"编号": 3, "from": "子任务提问", "text": "用什么？", "data": {"task_id": 2, "question_id": 3}}]
+    assert "以前说过的话" in sent and '"编号": 41' in sent
+    assert all(t in system for t in ("answer_task", "拿不准", "不能代答"))
     description = next(t["description"] for t in body["tools"] if t["name"] == "mcp__front__propose_task")
     assert all(t in description for t in ("coding", "web", "research", "strong", "light")) and "front" not in description
     assert w.log and all(e["subpath"] == "" for e in w.log)
@@ -550,7 +557,7 @@ def test_with_the_real_kernel(tmp_path):
                             await asyncio.sleep(0.05)
 
                 def said():
-                    return [m["text"] for m in kernel.messages(root) if m["role"] == "front"]
+                    return [m["text"] for m in kernel.messages(root) if m["sender"] == "front"]
 
                 root = (await human("POST", "/v1/projects",
                                     json={"name": "小工具", "budget_micros": 10_000_000}))["root"]["id"]
@@ -583,3 +590,93 @@ def test_with_the_real_kernel(tmp_path):
     history = json.dumps(last["messages"], ensure_ascii=False)
     assert all(t in history for t in ("帮我写个 add", "已经提出来了", "请批准", "刚才要写什么"))
     well_formed(last["messages"])
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_front_answers_a_child_for_the_human(tmp_path, told):
+    """人说过：前台直接代答。没说过：前台问人，人在聊天里回答后代答。子任务都接着原来的 Run 跑。"""
+    first = "帮我写个 add" + ("，分隔符用逗号" if told else "")
+    # 消息编号：1 人、2 前台、3 起草好的通知、4 前台、5 提问；没说过时 6 前台问人、7 人回答
+    answer = ("answer_task", {"task_id": 2, "question_id": 5, "text": "用逗号", "basis": 1 if told else 7})
+    ask_human = [] if told else ["任务问分隔符用什么？"]
+    model = Model(front=[("propose_task", {"goal": "写 add", "profile": "coding", "budget_usd": 1}), "提出来了",
+                         "请批准", *ask_human, answer, "替你答了"],
+                  lead=[Wait(60, "不用做")])
+    proxy = Drafting()
+    proxy.replies = [reply({"goal": "写 add 函数", "acceptance": [HUMAN_ITEM]})]
+
+    async def main():
+        proxy.gate = asyncio.Event()  # 前台回完第一句才起草好，消息编号就固定了
+        harness = Processes(tmp_path / "harness")
+        admin = {n: secrets.token_urlsafe(32) for n in ("sandbox", "memory")}
+        for name, token in admin.items():
+            (tmp_path / f"{name}-admin-token").write_text(token)
+        (tmp_path / "proxy-admin-key").write_text(proxy.admin)
+        servers = [TestServer(a) for a in (
+            sandbox.make_app(Boxes(tmp_path / "ws"), admin["sandbox"], tmp_path / "commands.jsonl", harness),
+            memory.make_app(admin["memory"], tmp_path / "memory.db"), proxy.app(), model.app())]
+        for server in servers:
+            await server.start_server()
+        urls = [str(s.make_url("")).rstrip("/") for s in servers]
+        config = dispatching.Config(
+            tmp_path, sandbox_url=urls[0], memory_url=urls[1], proxy_url=urls[2], harness_sandbox_url=urls[0],
+            harness_memory_url=urls[1], harness_model_url=urls[3], front_idle=1, interval=0.05, linger=0.3,
+            spend_interval=0.1)
+        kernel = RealKernel(tmp_path / "kernel.db")
+        service = TestServer(make_app(kernel, HUMAN, dispatching.Dispatcher(kernel, config)))
+        await service.start_server()
+        config.harness_kernel_url = str(service.make_url("")).rstrip("/")
+        try:
+            async with aiohttp.ClientSession() as client:
+                async def call(method, url, token=HUMAN, **kw):
+                    async with client.request(method, url, headers=auth(token), **kw) as r:
+                        assert r.status == 200, await r.text()
+                        return await r.json()
+
+                async def human(path, **kw):
+                    return await call("POST", str(service.make_url(path)), **kw)
+
+                async def until(check):
+                    async with asyncio.timeout(30):
+                        while not check():
+                            await asyncio.sleep(0.05)
+
+                def said():
+                    return [m["text"] for m in kernel.messages(root) if m["sender"] == "front"]
+
+                root = (await human("/v1/projects", json={"name": "小工具", "budget_micros": 10_000_000}))["root"]["id"]
+                await human(f"/v1/projects/{root}/messages", json={"text": first})
+                await until(lambda: "提出来了" in said())
+                proxy.gate.set()
+                await until(lambda: "请批准" in said())
+                await human("/v1/tasks/2/approve", json={"version": kernel.task(2)["contract_version"]})
+                await until(lambda: [p for p in harness.packets if p["profile"] == "coding"])
+                child = next(p for p in harness.packets if p["profile"] == "coding")["kernel"]
+                # 前台空闲释放之后才提问，由新 Run 接着原来的对话处理
+                await until(lambda: kernel.task(root)["runs"][0]["ended_at"])
+                question = (await call("POST", child["url"] + "/v1/run/ask", child["token"],
+                                       json={"question": "分隔符用什么？"}))["question_id"]
+                assert question == 5
+                if not told:
+                    await until(lambda: "任务问分隔符用什么？" in said())
+                    assert kernel.task(2)["questions"][0]["with"] == "human" and kernel.task(2)["state"] == "waiting"
+                    await human(f"/v1/projects/{root}/messages", json={"text": "用逗号吧"})
+                await until(lambda: "替你答了" in said())
+                await until(lambda: kernel.task(2)["state"] == "running")
+                got = await call("GET", child["url"] + f"/v1/run/answer?question_id={question}&wait=5", child["token"])
+                assert got == {"answer": "用逗号", "answered_by": "front"}
+                (q,) = kernel.task(2)["questions"]
+                assert (q["answered_by"], q["basis"]["text"]) == ("front", first if told else "用逗号吧")
+                assert len(kernel.task(2)["runs"]) == 1
+                await human(f"/v1/tasks/{root}/cancel", json={})
+                await until(lambda: not kernel.open_runs())
+        finally:
+            await service.close()
+            kernel.store.close()
+            for server in servers:
+                await server.close()
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+    history = json.dumps([r["body"]["messages"] for r in model.requests if r["who"] == "front"][-1], ensure_ascii=False)
+    assert "子任务提问" in history and '\\"编号\\": 5' in history
+    assert "人以前在对话里说过的" in history  # 恢复对话后附上以前的编号

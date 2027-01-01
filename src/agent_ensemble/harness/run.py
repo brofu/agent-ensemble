@@ -349,8 +349,8 @@ class Run:
             self.turn = ""
             await self.turn_result(client, message)
             if self.turn == "ask":
-                answer = await kernel.answer(self.question)
-                message, reminders = f"人的答复：\n{answer}", 0
+                answer, relayed = await kernel.answer(self.question)
+                message, reminders = f"{'前台代人的答复' if relayed else '人的答复'}：\n{answer}", 0
             elif reminders < MAX_REMINDERS:
                 reminders += 1
                 message = "你还没有提交。完成了用 submit；有必须由人决定的事用 ask。"

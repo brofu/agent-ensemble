@@ -23,6 +23,7 @@ from typing import Any
 
 import aiohttp
 
+from .artifacts import Artifacts
 from .kernel import Conflict, Kernel
 from .profiles import FRONT, PROFILES, TIERS
 from .proxy import Proxy, ServiceError
@@ -50,6 +51,7 @@ class Config:
     max_runs: int = 4  # 同时干活的 Run，不含前台
     max_fronts: int = 4  # 同时在回话的前台
     front_idle: float = 300  # 前台空闲这么久就释放容器
+    front_answer_wait: float = 180  # 子任务的提问归前台处理这么久，之后归人
     mock: bool = False  # 上游是假模型，界面上标明花费是模拟的
     subscription: bool = False  # 订阅模式：代理是我们的网关，起草要经 harness
     interval: float = 2  # 轮询间隔（秒），下同
@@ -78,6 +80,7 @@ class Config:
                 setattr(c, f"harness_{name}_url", url)
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
         c.max_fronts = int(env.get("ENS_MAX_FRONTS", c.max_fronts))
+        c.front_answer_wait = float(env.get("ENS_FRONT_ANSWER_WAIT", c.front_answer_wait))
         c.subscription = env.get("ENS_SUBSCRIPTION") == "1"
         c.mock = env.get("ENS_MOCK") == "1"
         return c
@@ -148,6 +151,8 @@ def _since(at: str) -> float:
 class Dispatcher:
     def __init__(self, kernel: Kernel, config: Config) -> None:
         self.kernel, self.config = kernel, config
+        kernel.front_answer_wait = config.front_answer_wait
+        self.artifacts = Artifacts(config.home / "artifacts")
         self.lives: dict[int, Live] = {}
         self.tokens: dict[bytes, int] = {}  # Run 凭证的哈希。Run 结束后仍认得，好回答 run_ended
         self.blocked = ""  # 有任务要开却开不了的原因
@@ -606,7 +611,7 @@ class Dispatcher:
                       or state == State.READY and not self.kernel.pending(task["id"])):
             return "等你发消息"
         if state == State.WAITING:
-            return "等你答复提问"
+            return "等前台答复提问" if self.kernel.asking(task["id"]) == "front" else "等你答复提问"
         if state == State.ACCEPTING:
             return "等待验收"
         if state != State.READY:
@@ -785,7 +790,7 @@ class Dispatcher:
         full = self.kernel.task(task["id"])
         history = [
             f"以前的提问（模型提出）：{_clip(q['question'], HISTORY_LIMIT)}\n"
-            f"人的答复：{_clip(q['answer'], HISTORY_LIMIT)}"
+            f"{'前台代人的' if q['answered_by'] == 'front' else '人的'}答复：{_clip(q['answer'], HISTORY_LIMIT)}"
             for q in full["questions"] if q["answer"] is not None]
         for e in reversed(full["events"]):
             if e["kind"] == "state" and e["data"].get("reason") and e["from_state"] in (

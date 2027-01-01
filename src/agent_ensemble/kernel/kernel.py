@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import board
 from . import contract as contracts
 from .profiles import FRONT, PROFILES, TIERS, Profile
 from .states import FRONT_ONLY, RETRYABLE, Actor, IllegalTransition, Reason, State, check
@@ -16,11 +17,12 @@ from .store import Store
 MAX_MESSAGE = 20000  # 一条消息、目标或意见的字符数上限
 MAX_NOTICE = 2000  # 通知里带的模型文字截到这么长
 MAX_PROPOSED = 5  # 同时等批准的子任务
+FRONT_ANSWER_WAIT = 180  # 子任务的提问归前台处理这么久（秒）
 ENDED = (State.DONE, State.CANCELLED, State.FAILED)  # 不再占预算余额的状态
+ANSWERERS = {"human": "人", "front": "前台代人"}
 NOTICES = {
     "drafted": "子任务 {} 的契约起草好了，等人批准",
     "draft_failed": "子任务 {} 的契约没有起草成",
-    "question": "子任务 {} 有提问，等人答复",
     "review": "子任务 {} 的程序项通过了，等人判定",
     "done": "子任务 {} 完成了",
     "failed": "子任务 {} 失败了",
@@ -90,6 +92,7 @@ class Kernel:
         self.store = Store(path)
         self.inputs = Path(path).parent / "inputs"  # 带入项目的归档
         self.instance: str = self.store.db.execute("SELECT id FROM instance").fetchone()[0]
+        self.front_answer_wait: float = FRONT_ANSWER_WAIT  # 调度器按配置改
 
     # ---- 人的操作 ----
 
@@ -236,18 +239,87 @@ class Kernel:
             self._move(db, task, State.READY, Actor.HUMAN, {"contract_version": version},
                        require=State.PROPOSED)
 
-    def answer(self, task_id: int, text: str) -> None:
+    def answer(self, task_id: int, text: str, question_id: int | None = None) -> None:
+        """人答复提问。给了 question_id 就只答这一个，防止答到别的提问上。和前台代答先到先得。"""
         _nonempty("答复", text)
+        if question_id is not None:
+            _positive("question_id", question_id)
         with self.store.write() as db:
             task = self._task(db, task_id)
             _not_front(task, "答复提问，请直接发消息")
-            self._move(db, task, State.READY, Actor.HUMAN, {"answer": text},
-                       require=State.WAITING, run_id=run["id"]
-                       if (run := self._open_run(db, task_id)) else None)
-            db.execute(
-                "UPDATE questions SET answer = ? WHERE task_id = ? AND answer IS NULL",
-                (text, task_id),
-            )
+            asked = board.questions(db, task_id)
+            question = asked[-1] if asked else None
+            if question_id is not None:
+                question = next((q for q in asked if q["id"] == question_id), None)
+                if question:
+                    self._unanswered(question)
+                if question is None or question is not asked[-1]:
+                    raise Conflict("这不是当前没答复的提问，请刷新后再看")
+            elif question and question["answered_by"] == "front" and task["state"] != State.WAITING:
+                self._unanswered(question)
+            self._answer(db, task, question, Actor.HUMAN, "human", text)
+
+    def answer_for(self, run_id: int, task_id: int, question_id: int, text: str, basis: int) -> None:
+        """前台代人答复子任务的提问。basis 必须是本对话里人发的消息；理解得对不对程序查不了。"""
+        _text("答复", text)
+        _positive("question_id", question_id)
+        _positive("basis", basis)
+        with self.store.write() as db:
+            root = self._front_turn(db, run_id)
+            task = self._task(db, task_id)
+            if task["parent_id"] != root["id"]:
+                raise NotFound(f"没有任务 {task_id}")
+            question = next((q for q in board.questions(db, task_id) if q["id"] == question_id), None)
+            if question is None:
+                raise NotFound(f"任务 {task_id} 没有提问 {question_id}")
+            self._unanswered(question)
+            said = board.get(db, basis)
+            # 对话里说的话，或人以前对这个任务的答复。对别的任务的答复不算
+            if not said or said["conversation"] != root["id"] or said["sender"] != "human" \
+                    or said["task_id"] not in (root["id"], task_id):
+                raise ValueError("basis 必须是本对话里人发的一条消息的编号")
+            self._answer(db, task, question, Actor.RUN, "front", text, {"basis": basis}, run_id)
+
+    @staticmethod
+    def _unanswered(question: dict[str, Any]) -> None:
+        if question["answer"] is not None:
+            raise Conflict(f"这个提问已经由{ANSWERERS[question['answered_by']]}答复过了，这次的答复没有保存")
+
+    def _answer(self, db: sqlite3.Connection, task: sqlite3.Row, question: dict[str, Any] | None, actor: Actor,
+                sender: str, text: str, data: dict[str, Any] | None = None, run_id: int | None = None) -> None:
+        """保存答复和恢复就绪在同一事务里。"""
+        if task["state"] != State.WAITING or question is None:
+            raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.WAITING}")
+        answer_id = board.post(db, question["conversation"], task["id"], sender, "answer", text,
+                               data=data, run_id=run_id, reply_to=question["id"])
+        run = self._open_run(db, task["id"])
+        self._move(db, task, State.READY, actor,
+                   {"question_id": question["id"], "answer_id": answer_id, "by": sender},
+                   run_id=run["id"] if run else None)
+
+    def asking(self, task_id: int) -> str | None:
+        """任务没答复的提问现在归谁处理（human / front），没有则 None。"""
+        db = self.store.db
+        asked = board.questions(db, task_id)
+        if not asked or asked[-1]["answer"] is not None:
+            return None
+        return self._with(db, self._task(db, task_id), asked[-1])
+
+    def _with(self, db: sqlite3.Connection, task: sqlite3.Row, question: dict[str, Any]) -> str:
+        """由记录推出，不另存状态，只看编号、状态和时间。"""
+        root = self._front_root(db, task)
+        if question["migrated"] or root is None or root["state"] in ENDED:  # 旧提问升级前就在等人
+            return "human"
+        if board.handled(db, root["id"]) >= question["id"]:  # 前台回复过了却没有代答
+            return "human"
+        age = (datetime.now(UTC) - datetime.fromisoformat(question["at"])).total_seconds()
+        return "human" if age >= self.front_answer_wait else "front"
+
+    def _front_root(self, db: sqlite3.Connection, task: sqlite3.Row) -> sqlite3.Row | None:
+        if task["parent_id"] is None:
+            return None
+        root = self._task(db, task["parent_id"])
+        return root if _is_front(root) else None
 
     def cancel(self, task_id: int) -> None:
         with self.store.write() as db:
@@ -398,17 +470,17 @@ class Kernel:
             self._end_run(db, run_id, "submitted", delivery=delivery)
 
     def ask(self, run_id: int, question: str) -> int:
-        """提问并等待。Run 保持未结束。"""
+        """提问并等待，返回提问的消息编号。Run 保持未结束。前台的子任务问到前台的对话里并唤醒它。"""
         _nonempty("问题", question)
         with self.store.write() as db:
             task, _ = self._active(db, run_id)
             _not_front(task, "提问，请直接回复")
-            question_id = db.execute(
-                "INSERT INTO questions(task_id, run_id, question) VALUES (?, ?, ?)",
-                (task["id"], run_id, question),
-            ).lastrowid
-            self._move(db, task, State.WAITING, Actor.RUN, {"question": question}, run_id=run_id)
-            self._notify(db, task, "question", {"question": _clip(question)})
+            root = self._front_root(db, task)
+            question_id = board.post(db, root["id"] if root else task["id"], task["id"], "task", "question",
+                                     question, run_id=run_id)
+            self._move(db, task, State.WAITING, Actor.RUN, {"question_id": question_id}, run_id=run_id)
+            if root:
+                self._wake(db, root, {"task_id": task["id"], "kind": "question"})
             return question_id
 
     # ---- 前台：对话、派生子任务、预算 ----
@@ -424,7 +496,7 @@ class Kernel:
                 raise Conflict("预算已用完，请先提高总预算")
             if state not in (State.WAITING, State.READY, State.RUNNING, State.FAILED):
                 raise Conflict(f"任务当前是 {state}，不能再发消息")
-            message_id = self._say(db, task_id, "human", text)
+            message_id = board.post(db, task_id, task_id, "human", "chat", text)
             if state in (State.WAITING, State.FAILED):
                 run = self._open_run(db, task_id)
                 self._move(db, task, State.READY, Actor.HUMAN, {"message": message_id},
@@ -434,16 +506,13 @@ class Kernel:
             return message_id
 
     def messages(self, task_id: int, after: int = 0) -> list[dict[str, Any]]:
-        rows = self.store.db.execute(
-            "SELECT * FROM messages WHERE task_id = ? AND id > ? ORDER BY id", (task_id, after))
-        return [{**dict(r), "data": json.loads(r["data"])} for r in rows.fetchall()]
+        return board.messages(self.store.db, task_id, after)
 
     def pending(self, task_id: int) -> list[dict[str, Any]]:
-        """前台还没处理的消息：人和系统发的、在它回复过的位置之后的。"""
-        upto = self.store.db.execute(
-            "SELECT coalesce(max(upto), 0) FROM messages WHERE task_id = ? AND role = 'front'",
-            (task_id,)).fetchone()[0]
-        return [m for m in self.messages(task_id, upto) if m["role"] != "front"]
+        return board.pending(self.store.db, task_id)
+
+    def recent(self, task_id: int) -> list[dict[str, Any]]:
+        return board.recent(self.store.db, task_id)
 
     def reply(self, run_id: int, text: str, upto: int) -> bool:
         """前台回复，处理到第 upto 条。返回是否还有未处理的消息。"""
@@ -453,7 +522,7 @@ class Kernel:
             task = self._front_turn(db, run_id)
             if upto not in {m["id"] for m in self.pending(task["id"])}:
                 raise ValueError("upto 必须是一条还没处理的消息的编号")
-            self._say(db, task["id"], "front", text, run_id=run_id, upto=upto)
+            board.post(db, task["id"], task["id"], "front", "chat", text, run_id=run_id, upto=upto)
             db.execute("UPDATE tasks SET attempts_used = 0 WHERE id = ?", (task["id"],))
             if self.pending(task["id"]):
                 return True
@@ -603,27 +672,21 @@ class Kernel:
             raise Conflict("任务不在执行中")
         return task
 
-    @staticmethod
-    def _say(db: sqlite3.Connection, task_id: int, role: str, text: str, data: dict[str, Any] | None = None,
-             run_id: int | None = None, upto: int | None = None) -> int:
-        return db.execute(
-            "INSERT INTO messages(task_id, run_id, role, text, data, upto, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (task_id, run_id, role, text, _dump(data or {}), upto, _now())).lastrowid
-
     def _notify(self, db: sqlite3.Connection, task: sqlite3.Row, kind: str,
                 data: dict[str, Any] | None = None, *, wake: bool = True) -> None:
         """子任务有进展时给前台根任务留一条消息，前台在等着就唤醒它。"""
-        if task["parent_id"] is None:
-            return
-        root = self._task(db, task["parent_id"])
-        if not _is_front(root) or root["state"] in (State.DONE, State.CANCELLED):
+        root = self._front_root(db, task)
+        if root is None or root["state"] in (State.DONE, State.CANCELLED):
             return
         data = {"task_id": task["id"], "kind": kind, **(data or {})}
-        self._say(db, root["id"], "system", NOTICES[kind].format(task["id"]), data)
-        if wake and root["state"] == State.WAITING:
+        board.post(db, root["id"], task["id"], "system", "notice", NOTICES[kind].format(task["id"]), data=data)
+        if wake:
+            self._wake(db, root, {"task_id": task["id"], "kind": kind})
+
+    def _wake(self, db: sqlite3.Connection, root: sqlite3.Row, data: dict[str, Any]) -> None:
+        if root["state"] == State.WAITING:
             run = self._open_run(db, root["id"])
-            self._move(db, root, State.READY, Actor.SCHEDULER, {"task_id": task["id"], "kind": kind},
-                       run_id=run["id"] if run else None)
+            self._move(db, root, State.READY, Actor.SCHEDULER, data, run_id=run["id"] if run else None)
 
     def record_spent(self, task_id: int, micros: int) -> None:
         """任务累计花费，只增不减。"""
@@ -745,7 +808,10 @@ class Kernel:
             return [dict(r) for r in found]
 
         view["runs"] = rows("runs")
-        view["questions"] = rows("questions")
+        view["questions"] = [{
+            **{k: q[k] for k in ("id", "run_id", "question", "answer", "answered_by", "basis")},
+            "with": None if q["answer"] is not None else self._with(db, view, q),
+        } for q in board.questions(db, task_id)]
         view["events"] = [{**e, "data": json.loads(e["data"])} for e in rows("events")]
         for run in view["runs"]:
             run["delivery"] = json.loads(run["delivery"]) if run["delivery"] else None
@@ -843,7 +909,7 @@ class Kernel:
         if (current, target, actor) in FRONT_ONLY:
             # 撤销只用于前台派生的子任务，另两项只用于前台根任务
             owner = task
-            if target is State.CANCELLED:
+            if target is State.CANCELLED or actor is Actor.RUN:  # 这两项看的是上级
                 owner = None if task["parent_id"] is None else self._task(db, task["parent_id"])
             if owner is None or not _is_front(owner) or owner["parent_id"] is not None:
                 raise IllegalTransition(f"{current} -> {target}（由 {actor} 触发）只用于前台")

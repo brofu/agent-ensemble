@@ -255,6 +255,15 @@ def test_history_in_system_prompt(tmp_path):
     assert "这些是记录" not in systems[1]
 
 
+def test_relayed_answer_is_not_called_human(tmp_path):
+    w = World(tmp_path, "relayed", lead=[[("ask", {"question": "用哪个？"})], SUBMIT])
+    w.kernel.replies["answer"] = [(200, {"answer": "用第一个", "answered_by": "front"})]
+    go(w)
+    assert w.code == 0, w.err
+    prompt = json.dumps(w.model.requests[1]["body"]["messages"], ensure_ascii=False)
+    assert "前台代人的答复" in prompt and "用第一个" in prompt
+
+
 def test_ask_answer_submit_and_reminders(tmp_path):
     ask = World(tmp_path, "ask", lead=[[("ask", {"question": "用哪个？"}), ("bash", {"command": "touch late"})],
                                       "想一想", "再想想", SUBMIT])

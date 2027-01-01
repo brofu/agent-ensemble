@@ -204,6 +204,46 @@ async function preview(browser) {
   errors.length = 0;
 }
 
+/** 子任务的提问归前台、代答的显示、归人时才出卡片。 */
+async function answers(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/p/${TASK}`);
+  const asked = page.locator(".msg.question");
+  await asked.getByText("任务 2 的提问").waitFor();
+  assert((await asked.innerText()).includes(PAYLOAD));
+  await page.locator(".panel .list li", { hasText: "任务 2" }).getByText("前台正在处理提问").waitFor();
+  assert.strictEqual(await page.locator("article.decide", { hasText: "待答复" }).count(), 0);
+  await inert(page);
+  // 任务详情里归前台时也能直接答复，但不算“等你决定”
+  await asked.getByRole("link", { name: "查看任务" }).click();
+  await page.getByText("前台正在处理提问。你也可以").waitFor();
+  await page.getByLabel("你的答复").waitFor();
+  assert.strictEqual(await page.locator("article.decide").count(), 0);
+
+  await need("front_answers");
+  await page.locator("dl", { hasText: "前台代答，依据你说的：“分隔符用逗号" }).waitFor();
+  await page.locator(".timeline li", { hasText: "前台代答" }).waitFor();
+  await page.getByRole("link", { name: "回到 project" }).click();
+  const answer = page.locator(".msg.answer");
+  await answer.getByText("前台代答（任务 2）").waitFor();
+  assert((await answer.innerText()).includes("依据你说的：“分隔符用逗号"));
+  assert((await answer.innerText()).includes(PAYLOAD));
+  await inert(page);
+  await shots(page, "11-answered", "chat");
+
+  await need("ask_again");  // 前台回复了却没代答，归人
+  const card = page.locator("article.decide", { hasText: "待答复" });
+  await card.waitFor();
+  assert((await card.innerText()).includes("第二问"));
+  await card.getByLabel("你的答复").fill("分号 " + PAYLOAD);
+  await card.getByRole("button", { name: "发送答复" }).click();
+  await page.locator(".msg.answer", { hasText: "你答复了任务 2" }).waitFor();
+  await card.waitFor({ state: "detached" });
+  await page.goto(`${BASE}/#/t/2`);
+  await page.locator("dl", { hasText: "你答复的" }).waitFor();
+  await inert(page);
+}
+
 async function dashboard(browser) {
   const page = await open(browser);
   const expected = JSON.parse(process.env.EXPECTED);
@@ -285,7 +325,7 @@ async function dashboard(browser) {
 (async () => {
   const browser = await chromium.launch();
   try {
-    await { flow, stale, preview, dashboard }[SCENARIO](browser);
+    await { flow, stale, preview, answers, dashboard }[SCENARIO](browser);
     assert.deepStrictEqual(errors, []);
   } finally {
     await browser.close();

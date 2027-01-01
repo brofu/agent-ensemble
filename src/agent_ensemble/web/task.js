@@ -1,0 +1,413 @@
+// 任务相关的部件：契约、决定卡片、交付和产物、任务详情页。
+import {
+  ACTORS, OUTCOMES, PROFILES, REASONS, STATES, TIERS,
+  api, button, confirmBox, dollars, el, localize, money, poll, reconcile, size, time,
+} from "./ui.js";
+
+const TEXT_LIMIT = 200 * 1024;
+const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+
+const goalLine = (task) => task.contract.goal.trim().split("\n")[0].slice(0, 80);
+const taskLink = (id, label) => el("a", { href: `#/t/${id}` }, label || `任务 ${id}`);
+
+export function stateText(task) {
+  return STATES[task.state] + (task.reason ? `（${REASONS[task.reason] || task.reason}）` : "");
+}
+
+export const badge = (task) => el("span", { class: `badge ${task.state}` }, stateText(task));
+
+// ---- 契约 ----
+
+function bullets(title, items) {
+  return items?.length ? [el("h4", {}, title), el("ul", {}, items.map((t) => el("li", {}, t)))] : [];
+}
+
+export function contractView(task) {
+  const c = task.contract;
+  const programs = c.acceptance.filter((i) => i.kind === "program");
+  const humans = c.acceptance.filter((i) => i.kind === "human");
+  const tag = (i) => (i.regression ? "（回归）" : "") + i.description;
+  return el("div", { class: "contract" },
+    el("h4", {}, "目标"), el("p", { class: "pre" }, c.goal),
+    bullets("不做", c.non_goals), bullets("约束", c.constraints), bullets("假设", c.assumptions),
+    programs.length ? [el("h4", {}, "程序检查"), el("ul", {}, programs.map((i) =>
+      el("li", {}, tag(i), el("details", {}, el("summary", {}, "命令"), el("pre", {}, i.command)))))] : [],
+    humans.length ? [el("h4", {}, "由你判断"), el("ul", {}, humans.map((i) => el("li", {}, tag(i))))] : [],
+    Object.entries(c.check_files || {}).map(([path, text]) =>
+      el("details", {}, el("summary", {}, `检查文件 ${path}`), el("pre", {}, text))),
+    task.input ? el("p", { class: "muted" },
+      `带入的项目：${task.input.files} 个文件，${size(task.input.size)}`) : null);
+}
+
+// ---- 决定卡片 ----
+
+function card(title, task, ...body) {
+  return el("article", { class: "card decide", "data-task": String(task.id) },
+    el("h3", {}, title),
+    el("p", { class: "muted" }, taskLink(task.id, `任务 ${task.id}`),
+      ` · ${PROFILES[task.profile] || task.profile} · 预算 ${money(task.budget_micros)}，已花 ${money(task.spent_micros)}`),
+    body);
+}
+
+function cancelButton(task, refresh) {
+  return button("取消任务", async () => {
+    if (!await confirmBox(`取消任务 ${task.id}？取消后不能恢复。`, "取消任务")) return;
+    await api("POST", `/v1/tasks/${task.id}/cancel`, {});
+    refresh();
+  }, { kind: "danger" });
+}
+
+function approvalCard(task, questions, refresh, drafted) {
+  const version = task.contract_version;
+  const ready = task.contract.acceptance.length > 0;
+  const failure = [...task.events].reverse().find((e) => e.kind === "draft_failed" || e.kind === "contract");
+  const feedback = el("textarea", { rows: "2", "aria-label": "修改意见" });
+  const edit = el("div", { class: "edit", hidden: ready },
+    el("label", {}, ready ? "修改意见（要回答模型的问题也写在这里）" : "补充意见（可以不填）", feedback),
+    button(ready ? "提交修改意见" : "让模型起草", async () => {
+      if (ready && !feedback.value.trim()) throw new Error("请先填写修改意见");
+      const result = await api("POST", `/v1/tasks/${task.id}/draft`, { version, feedback: feedback.value });
+      drafted.set(`${task.id}:${result.contract_version}`, result.questions);
+      node.dataset.version = "";  // 自己要来的新版本，直接换上
+      refresh();
+    }, { busy: "模型正在起草，可能要几分钟……" }));
+  const approve = button("批准", async () => {
+    await api("POST", `/v1/tasks/${task.id}/approve`, { version });  // 只批准眼前这一版
+    refresh();
+  }, { kind: "primary", busy: "正在试跑验收项，可能要几分钟，请不要关闭页面……" });
+  let status = null;
+  if (!ready) {
+    status = failure?.kind === "draft_failed"
+      ? el("p", { class: "error" }, `契约没有起草成：${localize(failure.data.error)}`)
+      : el("p", { class: "muted" }, "契约正在起草。模型起草完会出现在这里。");
+  }
+  const node = card(`${ready ? "待批准" : "起草中"}：${goalLine(task)}`, task,
+    ready ? contractView(task) : status,
+    ready ? el("p", { class: "muted" },
+      `契约第 ${version} 版 · 模型档位：${TIERS[task.lead_tier]} / ${TIERS[task.worker_tier]}`) : null,
+    questions?.length ? [el("h4", {}, "起草时模型的问题"), el("ul", {}, questions.map((q) => el("li", {}, q)))] : null,
+    el("div", { class: "actions" },
+      ready ? approve : null,
+      ready ? button("要求修改", () => { edit.hidden = !edit.hidden; if (!edit.hidden) feedback.focus(); }) : null,
+      cancelButton(task, refresh)),
+    edit);
+  node.dataset.version = ready ? String(version) : "";
+  return node;
+}
+
+/** 契约换了版本：旧卡片不能再批准，等人点开新版本。 */
+function staleApproval(node, version, rebuild) {
+  const shown = node.dataset.version;
+  if (!shown || shown === String(version)) return false;
+  node.rebuild = rebuild;
+  for (const b of node.querySelectorAll("button.primary, .edit button")) {
+    b.disabled = true;
+    b.dataset.locked = "1";
+  }
+  let notice = node.querySelector(".stale");
+  if (!notice) {
+    node.append(notice = el("div", { class: "stale", role: "alert" }, el("p"),
+      el("button", { type: "button", onclick: () => {
+        const next = node.rebuild();
+        next.dataset.key = node.dataset.key;
+        next.dataset.sig = node.dataset.next;
+        node.replaceWith(next);
+      } }, "查看新版本")));
+  }
+  notice.firstChild.textContent = `契约已更新到第 ${version} 版，这里显示的是旧版，不能再批准。`;
+  return true;
+}
+
+function checkedRun(task) {
+  const run = task.runs.at(-1);
+  if (task.state !== "accepting" || !run) return null;
+  return task.events.some((e) => e.kind === "checked" && e.run_id === run.id) ? run : null;
+}
+
+/** 某次 Run 的验收记录。 */
+function acceptance(task, run) {
+  const found = { results: {}, evidence: {}, items: {}, comment: "" };
+  for (const e of task.events) {
+    if (e.run_id !== run.id || !e.data.results) continue;
+    Object.assign(found.results, e.data.results);
+    Object.assign(found.evidence, e.data.evidence || {});
+    Object.assign(found.items, e.data.items || {});
+    found.comment = e.data.comment || found.comment;
+  }
+  return found;
+}
+
+function acceptanceView(task, run) {
+  const { results, evidence, items, comment } = acceptance(task, run);
+  const rows = Object.entries(results).map(([id, ok]) => {
+    const e = evidence[id];
+    return el("li", {}, el("span", { class: ok ? "pass" : "fail" }, ok ? "通过" : "不通过"), " ", items[id] || id,
+      e ? el("details", {}, el("summary", {}, "命令和输出"),
+        el("pre", {}, [
+          `$ ${e.command}`,
+          e.exit_code === undefined ? "" : `退出码 ${e.exit_code}${e.timed_out ? "，超时" : ""}`,
+          e.note, e.stdout, e.stderr,
+        ].filter(Boolean).join("\n"))) : null);
+  });
+  return rows.length ? el("div", {}, el("h4", {}, "验收结果"), el("ul", { class: "results" }, rows),
+    comment ? el("p", { class: "pre" }, `你的意见：${comment}`) : null) : null;
+}
+
+function reviewCard(task, run, refresh) {
+  const humans = task.contract.acceptance.filter((i) => i.kind === "human");
+  const comment = el("textarea", { rows: "2" });
+  const choices = humans.map((item, n) => {
+    const name = `review-${task.id}-${run.id}-${n}`;
+    const radio = (label) => el("label", { class: "choice" }, el("input", { type: "radio", name }), label);
+    const pass = radio("通过"), fail = radio("不通过");
+    return { item, pass, fail, node: el("fieldset", {}, el("legend", {}, item.description), pass, fail) };
+  });
+  return card(`待判定：${goalLine(task)}`, task,
+    deliveryView(task, run),
+    acceptanceView(task, run),
+    el("h4", {}, "请逐项判定"), choices.map((c) => c.node),
+    el("label", {}, "意见（有不通过时必填，会交给下一次执行）", comment),
+    el("div", { class: "actions" },
+      button("提交判定", async () => {
+        const results = {};
+        for (const c of choices) {
+          const pass = c.pass.firstChild.checked;
+          if (!pass && !c.fail.firstChild.checked) throw new Error("请把每一项都选上通过或不通过");
+          results[c.item.id] = pass;
+        }
+        if (Object.values(results).includes(false) && !comment.value.trim()) {
+          throw new Error("判为不通过时必须写意见");
+        }
+        await api("POST", `/v1/tasks/${task.id}/review`, { run_id: run.id, results, comment: comment.value });
+        refresh();
+      }, { kind: "primary" }),
+      cancelButton(task, refresh)));
+}
+
+function answerCard(task, question, refresh) {
+  const text = el("textarea", { rows: "3" });
+  return card(`待答复：${goalLine(task)}`, task,
+    el("p", { class: "pre" }, question.question),
+    el("label", {}, "你的答复", text),
+    el("div", { class: "actions" },
+      button("发送答复", async () => {
+        await api("POST", `/v1/tasks/${task.id}/answer`, { text: text.value });
+        refresh();
+      }, { kind: "primary" }),
+      cancelButton(task, refresh)));
+}
+
+function reopenForm(task, refresh) {
+  const exhausted = task.reason === "budget_exhausted";
+  const budget = el("input", { type: "text", inputmode: "decimal",
+    placeholder: exhausted ? "" : `不填则保持 ${money(task.budget_micros)}` });
+  return [
+    el("label", {}, `新的预算上限（美元，含已花掉的部分${exhausted ? "，必填" : ""}）`, budget),
+    el("div", { class: "actions" }, button("重开任务", async () => {
+      const body = {};
+      if (budget.value.trim()) body.budget_micros = dollars(budget.value);
+      await api("POST", `/v1/tasks/${task.id}/reopen`, body);
+      refresh();
+    }, { kind: "primary" })),
+  ];
+}
+
+function exhaustedCard(task, refresh) {
+  return card(`预算用完：${goalLine(task)}`, task,
+    el("p", {}, "这个任务把预算花完了。提高预算后重开，或者就让它停在这里。"), reopenForm(task, refresh));
+}
+
+/**
+ * 这个任务现在要人做的决定，没有则 null。返回 reconcile 用的条目。
+ * questions(task) 给出起草时的问题；drafted 记着本页起草得到的问题。
+ */
+export function decision(task, questions, refresh, drafted) {
+  const key = `decide-${task.id}`;
+  if (task.state === "proposed") {
+    const asked = drafted.get(`${task.id}:${task.contract_version}`) || questions(task);
+    const failures = task.events.filter((e) => e.kind === "draft_failed").length;
+    const sig = ["approve", task.contract_version, task.budget_micros, asked, failures];
+    const build = () => approvalCard(task, asked, refresh, drafted);
+    return { key, sig, build, stale: (node) => {
+      node.dataset.next = JSON.stringify(sig);
+      return staleApproval(node, task.contract_version, build);
+    } };
+  }
+  const run = checkedRun(task);
+  if (run) return { key, sig: ["review", run.id], build: () => reviewCard(task, run, refresh) };
+  const question = task.questions.find((q) => q.answer === null);
+  if (task.state === "waiting" && question) {
+    return { key, sig: ["answer", question.id], build: () => answerCard(task, question, refresh) };
+  }
+  if (task.state === "failed" && task.reason === "budget_exhausted" && task.profile !== "front") {
+    return { key, sig: ["budget", task.budget_micros], build: () => exhaustedCard(task, refresh) };
+  }
+  return null;
+}
+
+// ---- 交付和产物 ----
+
+const filePath = (task, run, path) =>
+  `/v1/tasks/${task.id}/runs/${run.id}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
+
+async function showFile(task, run, file, box) {
+  const type = IMAGES[file.path.split(".").pop().toLowerCase()];
+  if (!type && file.size > TEXT_LIMIT) throw new Error("文件太大，请下载后查看");
+  const r = await fetch(filePath(task, run, file.path));
+  if (!r.ok) throw new Error((await r.json()).error);
+  const data = await r.arrayBuffer();
+  if (type) {
+    const url = URL.createObjectURL(new Blob([data], { type }));
+    box.replaceChildren(el("img", { src: url, alt: file.path, onload: () => URL.revokeObjectURL(url) }));
+    return;
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    throw new Error("这不是文本文件，请下载后查看");
+  }
+  box.replaceChildren(el("pre", {}, text));
+}
+
+function fileRow(task, run, file) {
+  const box = el("div", { class: "shown" });
+  const toggle = button("查看", async () => {
+    if (box.firstChild) box.replaceChildren();
+    else await showFile(task, run, file, box);
+    toggle.textContent = box.firstChild ? "收起" : "查看";
+  }, { kind: "small" });
+  return el("li", {},
+    el("div", { class: "file" },
+      el("span", { class: "name" }, file.path), el("span", { class: "muted" }, size(file.size)), toggle,
+      el("a", { href: filePath(task, run, file.path), download: file.path.split("/").pop() }, "下载")),
+    box);
+}
+
+function previewView(task, run) {
+  const box = el("div", { class: "preview" });
+  const open = button("打开网页预览", async () => {
+    const { url, entries } = await api("POST", `/v1/tasks/${task.id}/runs/${run.id}/preview`, {});
+    const src = (entry) => url + entry.split("/").map(encodeURIComponent).join("/");
+    const frame = el("iframe", { sandbox: "allow-scripts", title: "网页预览", src: src(entries[0]) });
+    const select = entries.length > 1 ? el("label", {}, "入口页面",
+      el("select", { onchange: (e) => { frame.src = src(e.target.value); } },
+        entries.map((p) => el("option", { value: p }, p)))) : null;
+    box.replaceChildren(
+      el("p", { class: "muted" },
+        "预览在隔离的框里运行，链接 1 小时有效。页面里用 localStorage 等浏览器存储会报错，这是预期的限制。"),
+      select || "", frame,
+      el("button", { type: "button", onclick: () => box.replaceChildren(open) }, "关闭预览"));
+  });
+  box.append(open);
+  return box;
+}
+
+export function deliveryView(task, run) {
+  const delivery = run.delivery;
+  const files = el("ul", { class: "files" }, el("li", { class: "muted" }, "正在读取产物清单……"));
+  const preview = el("div");
+  api("GET", `/v1/tasks/${task.id}/runs/${run.id}/files`).then((found) => {
+    files.replaceChildren(...found.files.slice(0, 200).map((f) => fileRow(task, run, f)));
+    if (found.total > 200) files.append(el("li", { class: "muted" }, `共 ${found.total} 个文件，只列出前 200 个`));
+    if (!found.total) files.append(el("li", { class: "muted" }, "没有文件"));
+    if (found.files.some((f) => /\.html?$/i.test(f.path))) preview.replaceChildren(previewView(task, run));
+  }).catch((e) => files.replaceChildren(el("li", { class: "error" }, e.message)));
+  return el("div", { class: "delivery" },
+    el("h4", {}, "交付说明（执行者自述）"), el("p", { class: "pre" }, delivery.summary || "无"),
+    bullets("遗留问题", delivery.known_issues),
+    preview, el("h4", {}, "产物"), files);
+}
+
+// ---- 任务详情 ----
+
+function eventText(e) {
+  const d = e.data;
+  if (e.kind === "created") return "建立任务";
+  if (e.kind === "contract") return `契约改为第 ${d.version} 版`;
+  if (e.kind === "input") return `带入项目（${d.files} 个文件）`;
+  if (e.kind === "checked") return "程序项验收完，等人判定";
+  if (e.kind === "reviewed") return `判定${Object.values(d.results).every(Boolean) ? "通过" : "不通过"}`;
+  if (e.kind === "released") return `释放执行环境：${localize(d.detail || "")}`;
+  if (e.kind === "partial") return d.error ? `未完成的产物没能保存：${localize(d.error)}` : "保存了未完成的产物";
+  if (e.kind === "draft_failed") return `契约起草失败：${localize(d.error)}`;
+  if (e.kind === "redraft") return `要求重新起草：${d.feedback}`;
+  if (e.kind === "budget") return `总预算改为 ${money(d.budget_micros)}`;
+  if (e.kind === "state") {
+    const move = `${e.from_state ? `${STATES[e.from_state]} → ` : ""}${STATES[e.to_state]}`;
+    const why = d.reason ? `（${REASONS[d.reason] || d.reason}）` : "";
+    return move + why + (d.detail ? `：${localize(d.detail).slice(0, 500)}` : "");
+  }
+  return "记录";
+}
+
+function runView(task, run) {
+  const outcome = run.outcome ? OUTCOMES[run.outcome] : "进行中";
+  const why = run.reason ? `（${REASONS[run.reason] || run.reason}）` : "";
+  return el("article", { class: "card" },
+    el("h3", {}, `第 ${task.runs.indexOf(run) + 1} 次执行：${outcome}${why}`),
+    el("p", { class: "muted" }, `${time(run.started_at)} 开始${run.ended_at ? `，${time(run.ended_at)} 结束` : ""}`,
+      ` · ${run.lead_model} / ${run.worker_model}`),
+    acceptanceView(task, run),
+    // 等人判定的那次，产物已经在上面的卡片里
+    run.delivery && run.id !== checkedRun(task)?.id ? deliveryView(task, run) : null);
+}
+
+const section = (key, sig, title, ...body) => ({
+  key, sig, build: () => el("section", {}, title ? el("h2", {}, title) : null, body.map((b) => b())),
+});
+
+export function taskPage(root, id, signal) {
+  const main = el("main", { class: "page detail" }, el("p", { class: "muted" }, "正在读取……"));
+  root.replaceChildren(main);
+  const drafted = new Map();
+  let started = false;
+  const refresh = poll(async () => {
+    const task = await api("GET", `/v1/tasks/${id}`, undefined, signal);
+    let questions = [];
+    if (task.parent_id && task.state === "proposed") {
+      const { messages } = await api("GET", `/v1/projects/${task.parent_id}/messages`, undefined, signal);
+      questions = draftQuestions(messages, task);
+    }
+    if (signal.aborted) return;
+    if (!started) { main.replaceChildren(); started = true; }
+    const back = task.parent_id ? `#/p/${task.parent_id}` : "#/";
+    const front = task.profile === "front";
+    const pending = decision(task, () => questions, refresh, drafted);
+    const ended = ["done", "cancelled", "failed"].includes(task.state);
+    reconcile(main, [
+      section("head", [task.state, task.reason, task.spent_micros, task.budget_micros, task.waiting_for], null,
+        () => el("a", { href: back }, task.parent_id ? "← 回到 project" : "← 回到列表"),
+        () => el("h1", {}, `任务 ${task.id}`, " ", badge(task)),
+        () => el("p", {}, `预算 ${money(task.budget_micros)}，已花 ${money(task.spent_micros)}`,
+          task.waiting_for ? ` · 正在等：${localize(task.waiting_for)}` : ""),
+        () => front ? el("p", {}, el("a", { href: `#/p/${task.id}` }, "打开对话")) : null),
+      ...(pending ? [pending] : []),
+      ...(task.state === "failed" && !front && pending === null
+        ? [section("reopen", [task.budget_micros, task.reason], "重开", () => reopenForm(task, refresh))] : []),
+      section("contract", [task.contract_version], "契约", () => contractView(task)),
+      ...(task.questions.length ? [section("questions", task.questions, "提问和答复", () =>
+        el("dl", {}, task.questions.map((q) => [el("dt", { class: "pre" }, q.question),
+          el("dd", { class: "pre" }, q.answer ?? "还没有答复")])))] : []),
+      ...task.runs.slice().reverse().map((run) => ({
+        key: `run-${run.id}`,
+        sig: [run.outcome, task.events.filter((e) => e.run_id === run.id && e.data.results).length,
+          checkedRun(task)?.id === run.id],
+        build: () => runView(task, run),
+      })),
+      section("timeline", [task.events.length], "时间线", () => el("ol", { class: "timeline" },
+        task.events.map((e) => el("li", {},
+          el("span", { class: "muted" }, `${time(e.at)} · ${ACTORS[e.actor] || e.actor}`),
+          el("span", { class: "pre" }, eventText(e)))))),
+      ...(!ended && !pending && !front
+        ? [section("cancel", [], null, () => el("div", { class: "actions" }, cancelButton(task, refresh)))] : []),
+    ]);
+  }, 3000, signal);
+}
+
+/** 前台的系统消息里带着起草时的问题；之后契约又改过就作废。 */
+export function draftQuestions(messages, task) {
+  const note = messages.findLast((m) => m.role === "system" && m.data.kind === "drafted" && m.data.task_id === task.id);
+  const saved = task.events.findLast((e) => e.kind === "contract");
+  return note && (!saved || note.at >= saved.at) ? note.data.questions : [];
+}

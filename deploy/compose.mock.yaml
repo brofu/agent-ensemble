@@ -17,6 +17,9 @@ services:
       timeout: 5s
       retries: 20
 
+  kernel:
+    environment: {ENS_MOCK: "1"}  # 网页上标明花费是模拟的
+
   litellm:
     environment: {NO_PROXY: mock}  # 免得被 Docker 注入的代理设置带走
     networks: [mock]

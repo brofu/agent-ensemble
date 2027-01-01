@@ -12,6 +12,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -196,6 +197,20 @@ def check_files(d: Deployment) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
 
 
+def check_web(d: Deployment, mode: str) -> None:
+    """镜像里带着静态页面；ens web 的链接能登录，仪表盘标明是否模拟。"""
+    base = f"http://127.0.0.1:{d.port}"
+    code = d.ens("web", "--no-open").split("/login#")[1].split()[0]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    assert "ens web" in opener.open(base + "/", timeout=10).read().decode()
+    assert "dashboardPage" in opener.open(base + "/static/dashboard.js", timeout=10).read().decode()
+    login = urllib.request.Request(base + "/login", data=json.dumps({"code": code}).encode(),
+                                   headers={"Origin": base, "Content-Type": "application/json"})
+    cookie = opener.open(login, timeout=10).headers["Set-Cookie"].split(";")[0]
+    page = urllib.request.Request(base + "/v1/dashboard", headers={"Cookie": cookie})
+    assert json.load(opener.open(page, timeout=10))["mode"] == mode
+
+
 def key_holders(d: Deployment) -> set[str]:
     """inspect 结果或进程环境里出现上游 key 的容器。"""
     found = set()
@@ -214,6 +229,7 @@ def test_compose(deployment):
     d.ens("up")
     services = d.containers()
     check_isolation(d, services)
+    check_web(d, "real")
     d.ens("up")  # 重复执行什么也不重建
     assert {n: c["Id"] for n, c in d.containers().items()} == {n: c["Id"] for n, c in services.items()}
 
@@ -309,6 +325,7 @@ def test_mock(mock_deployment):
     assert networks["mock"] == {f"{d.project}_mock"}
     assert {n for n, nets in networks.items() if nets & networks["mock"]} == {"mock", "litellm"}
 
+    check_web(d, "mock")
     assert note in d.ens("new", "写一个 add 函数", "--budget", "5")
     drafted = d.ens("draft", "T1")
     assert note in drafted and "【mock 示例】" in drafted and "test_add.py" in drafted

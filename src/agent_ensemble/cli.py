@@ -13,6 +13,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -305,6 +306,18 @@ def down(_: argparse.Namespace) -> None:
     from . import deploy
 
     deploy.down()
+
+
+def open_web(a: argparse.Namespace) -> None:
+    """用本机凭证换一次性登录链接。登录码放在 # 后面，不会进访问日志。"""
+    code = call("POST", "/v1/login", {})["code"]
+    url = f"{os.environ.get('ENS_URL', f'http://{HOST}:{port()}').rstrip('/')}/login#{code}"
+    print(f"在浏览器里打开（60 秒内有效，只能用一次）：\n{url}", flush=True)
+    if not a.no_open:
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError):
+            pass
 
 
 def percent(text: str) -> float:
@@ -612,6 +625,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--max-usage", type=percent, help=f"订阅用量最多涨几个百分点就暂停，默认 {MAX_USAGE:g}")
     add("down", down, "停止全部服务，保留数据", needs_id=False)
     add("serve", serve, "只启动内核（开发用）", needs_id=False)
+    s = add("web", open_web, "打开网页界面", needs_id=False)
+    s.add_argument("--no-open", action="store_true", help="只打印链接，不自动打开浏览器")
     s = add("new", new, "新建任务", needs_id=False)
     s.add_argument("goal", help="目标")
     s.add_argument("--budget", type=dollars, required=True, help="预算上限，美元")

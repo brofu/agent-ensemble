@@ -22,4 +22,4 @@ build-backend = "hatchling.build"
 packages = ["src/agent_ensemble"]
 
 [tool.pytest.ini_options]
-markers = ["docker: 需要可用的 Docker"]
+markers = ["docker: 需要可用的 Docker", "browser: 需要 node 和 playwright（用真浏览器）"]

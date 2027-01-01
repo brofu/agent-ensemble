@@ -35,7 +35,7 @@
 - 一次 Run 只对应一个任务和一个 ensemble，结束后不再改动。
 - 一个任务只属于一个 project，跨 project 用引用。
 
-**前台不是特殊的 ensemble。** 每个 project 有一个根任务，正在执行根任务的 ensemble 就是前台，由它与人对话。Project 结束后它被释放，可以接其他任务。
+**前台不是特殊的 ensemble。** 每个 project 有一个根任务，正在执行根任务的 ensemble 就是前台，由它与人对话。Project 结束后它被释放，可以接其他任务。具体设计见 [front-desk.md](front-desk.md)（草案）。
 
 **正式记录**只包含已验收的产物和人确认过的决定。消息不是正式记录。
 

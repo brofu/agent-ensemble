@@ -305,7 +305,7 @@ const { chromium, webkit } = require('playwright');
     async def main():
         provider, profile = DockerProvider(), PROFILES["web"]
         id = await provider.create(SandboxSpec("web-" + secrets.token_hex(6), profile.image,
-                                               profile.resources, max_lifetime=timedelta(minutes=5)))
+                                               profile.resources, profile.egress, max_lifetime=timedelta(minutes=5)))
         try:
             r = await provider.exec(id, ["/bin/sh", "-c", f"printf %s '{base64.b64encode(script).decode()}'"
                                          " | base64 -d > t.cjs && node t.cjs"], {}, 60)

@@ -257,6 +257,8 @@ class DockerProvider:
             await self._wait_proxy(proxy)
             # 外部域名的解析指向不存在的服务器，只剩容器名可解析
             network = ["--network", net, "--dns", "127.0.0.1"]
+            for name in ("NO_PROXY", "no_proxy"):  # 沙箱里自己起的服务不走代理，WebKit 不会自动跳过
+                network += ["-e", f"{name}=localhost,127.0.0.1,::1"]
             for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
                 network += ["-e", f"{name}=http://ens-proxy:{egress.PORT}"]
         memory = f"{r.memory_mb + r.disk_mb + 64}m"  # 内存盘占用的也是内存

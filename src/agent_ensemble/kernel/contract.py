@@ -35,7 +35,7 @@ def check_shape(c: Any) -> None:
     """格式检查，保存草稿时执行。允许验收项为空。"""
     if not isinstance(c, dict):
         raise InvalidContract("契约必须是一个 JSON 对象")
-    if unknown := set(c) - {"goal", "acceptance", "check_files", *LISTS}:
+    if unknown := set(c) - {"goal", "acceptance", "check_files", "check_network", *LISTS}:
         raise InvalidContract(f"未知字段：{', '.join(sorted(unknown))}")
     if not _text(c.get("goal")):
         raise InvalidContract("goal 不能为空")
@@ -43,6 +43,8 @@ def check_shape(c: Any) -> None:
         if not isinstance(c.get(name, []), list) or not all(map(_text, c.get(name, []))):
             raise InvalidContract(f"{name} 必须是非空文字的列表")
     _check_files(c.get("check_files", {}))
+    if not isinstance(c.get("check_network", False), bool):  # 省略即 false：检查时断网
+        raise InvalidContract("check_network 必须是 true 或 false")
     items = c.get("acceptance", [])
     if not isinstance(items, list):
         raise InvalidContract("acceptance 必须是列表")

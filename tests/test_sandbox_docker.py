@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import secrets
 import socket
 import subprocess
 import tarfile
@@ -12,10 +13,11 @@ import pytest
 
 from agent_ensemble.sandbox.archive import clean_archive
 from agent_ensemble.sandbox.docker import DockerProvider
-from agent_ensemble.sandbox.provider import (Isolation, ResourceExceeded, SandboxError, SandboxNotFound,
-                                             Unsupported)
+from agent_ensemble.sandbox.provider import (ImageNotFound, Isolation, ResourceExceeded, SandboxError,
+                                             SandboxNotFound, Unsupported)
 from agent_ensemble.sandbox.server import SERVICE, make_app
-from sandbox_conformance import DIAL, IMAGE, MB, Conformance, box, host_addresses, py, sh, spec
+from sandbox_conformance import (DIAL, IMAGE, MB, Conformance, box, build_marked, host_addresses, py,
+                                 remove_images, sh, spec)
 
 
 def docker(*args: str, input: bytes | None = None) -> str:
@@ -78,6 +80,36 @@ class TestDocker(Conformance):
                 assert [i.status for i in await provider.list() if i.id == id] == ["exited"]
 
         asyncio.run(main())
+
+    def test_pin_survives_a_rebuild(self, provider):
+        tag = f"ens-test-pin:{secrets.token_hex(6)}"
+        pinned = []
+
+        async def main():
+            pinned.append(await provider.pin(tag))
+            assert pinned[0].startswith("sha256:") and await provider.pin(tag) == pinned[0]
+            assert await provider.pin(pinned[0]) == pinned[0]
+            build_marked(tag, "v2")
+            pinned.append(await provider.pin(tag))
+            assert pinned[1] != pinned[0]
+            frozen = f"ens-frozen:{pinned[0].removeprefix('sha256:')[:32]}"
+            assert frozen in docker("image", "inspect", "--format", "{{join .RepoTags \" \"}}", pinned[0]).split()
+            for image, marker in ((pinned[0], b"v1"), (tag, b"v2")):
+                async with box(provider, image=image) as id:
+                    assert (await sh(provider, id, "cat /marker")).stdout == marker
+            for missing in ("ens-no-such-image:1", "sha256:" + "0" * 64):
+                with pytest.raises(ImageNotFound):
+                    await provider.pin(missing)
+                with pytest.raises(ImageNotFound):
+                    await provider.create(spec(image=missing))
+            with pytest.raises(ValueError):
+                await provider.pin("--help")
+
+        try:
+            build_marked(tag, "v1")
+            asyncio.run(main())
+        finally:
+            remove_images(tag, *pinned)
 
     def test_unsupported(self, provider):
         tag = "ens-test-volume:1"

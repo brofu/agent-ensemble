@@ -320,7 +320,7 @@ def test_approve_probes_every_program_item(tmp_path):
             assert status == 409 and "[b] 检查 b" in body["error"] and "test -e" in body["error"], body
             assert "[a]" not in body["error"] and "[c]" not in body["error"]
             assert w.task(task)["state"] == State.PROPOSED
-            assert [t for *_, t in w.sb.commands] == [60] * 3
+            assert [t for *_, t in w.sb.commands] == [60] * 6  # 每项两次
             assert all(puts == [("/workspace", {"x.py": b"1"})] for puts in w.sb.puts.values())
             await w.until(w.clean)
             code, out = await w.ens("approve", f"T{task}", "--yes")

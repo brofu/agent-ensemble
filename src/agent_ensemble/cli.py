@@ -213,6 +213,8 @@ def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
         rows.append(f"验收 [{item['id']}] {mark}{item['description']}{check}")
     if not c.get("acceptance"):
         rows.append("验收：还没有，批准前必须补上")
+    if c.get("check_network"):
+        rows.append("注意：检查时会联网，结果可能随时间变化")
     lines = [line for row in rows for line in ("  " + clean(row).replace("\n", "\n    ")).split("\n")]
     for path, text in c.get("check_files", {}).items():
         lines.append(f"  检查文件 {path}（{size(len(text.encode()))}）")

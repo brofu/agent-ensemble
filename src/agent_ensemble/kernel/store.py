@@ -5,8 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 7  # 表结构版本，记在 PRAGMA user_version
-UPGRADABLE = (4, 5, 6)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上，消息和提问搬进新表
+VERSION = 8  # 表结构版本，记在 PRAGMA user_version
+UPGRADABLE = (4, 5, 6, 7)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上，消息和提问搬进新表
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     lead_tier TEXT NOT NULL,
     worker_tier TEXT NOT NULL,
-    spent_micros INTEGER NOT NULL DEFAULT 0                    -- 已花的钱，只增不减
+    spent_micros INTEGER NOT NULL DEFAULT 0,                   -- 已花的钱，只增不减
+    check_env TEXT         -- 和契约一起冻结的检查环境（JSON）；空表示升级前批准的，按模板执行
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,6 +168,9 @@ class Store:
         columns = [r["name"] for r in self.db.execute("PRAGMA table_info(projects)")]
         upgrade = "ALTER TABLE projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';" \
             if columns and "tenant_id" not in columns else ""
+        tasks = [r["name"] for r in self.db.execute("PRAGMA table_info(tasks)")]
+        if tasks and "check_env" not in tasks:
+            upgrade += "ALTER TABLE tasks ADD COLUMN check_env TEXT;"
         move = ""
         if "role" in [r["name"] for r in self.db.execute("PRAGMA table_info(messages)")]:
             upgrade += SET_ASIDE

@@ -5,9 +5,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -19,10 +21,36 @@ from agent_ensemble.kernel.states import Reason
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class Boxes(BaseHTTPRequestHandler):
+    """假沙箱服务：批准时要锁定镜像。这里没有沙箱。"""
+
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply([])
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply({"image": "sha256:test"})
+
+    def log_message(self, *args):
+        pass
+
+
 @pytest.fixture(scope="module")
 def ens(tmp_path_factory):
     home = tmp_path_factory.mktemp("home") / "ens"
-    env = {**os.environ, "ENS_HOME": str(home), "ENS_LISTEN": "127.0.0.1, 127.0.0.2"}
+    home.mkdir()
+    (home / "sandbox-admin-token").write_text("test")
+    boxes = ThreadingHTTPServer(("127.0.0.1", 0), Boxes)
+    threading.Thread(target=boxes.serve_forever, daemon=True).start()
+    env = {**os.environ, "ENS_HOME": str(home), "ENS_LISTEN": "127.0.0.1, 127.0.0.2",
+           "ENS_SANDBOX_URL": f"http://127.0.0.1:{boxes.server_port}"}
     main = [sys.executable, "-c", "from agent_ensemble.cli import main; main()"]
 
     def run(*args, stdin=""):
@@ -44,6 +72,8 @@ def ens(tmp_path_factory):
     finally:
         server.terminate()
         server.wait(10)
+        boxes.shutdown()
+        boxes.server_close()
 
 
 def test_draft_approve_cancel(ens, tmp_path):

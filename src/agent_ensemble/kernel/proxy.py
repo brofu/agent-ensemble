@@ -19,7 +19,11 @@ from ..tokens import load_or_create
 
 
 class ServiceError(Exception):
-    """调用外部服务失败。消息里只有服务名和状态码。"""
+    """调用外部服务失败。消息里只有服务名和状态码。kind 是对方给的错误类别。"""
+
+    def __init__(self, message: str, kind: str = "") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class Proxy:

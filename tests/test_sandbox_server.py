@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from agent_ensemble.sandbox import server
 from agent_ensemble.sandbox.docker import DockerProvider
 from agent_ensemble.sandbox.harness import Conflict, HarnessInfo
-from agent_ensemble.sandbox.provider import (Archive, ExecResult, PlatformError, ResourceExceeded,
+from agent_ensemble.sandbox.provider import (Archive, ExecResult, ImageNotFound, PlatformError, ResourceExceeded,
                                              SandboxError, SandboxInfo, SandboxNotFound, Unsupported)
 
 ADMIN = "admin-" + secrets.token_urlsafe(32)
@@ -35,6 +35,11 @@ class Fake:
 
     def add(self, id, ttl=60):
         self.boxes[id] = SandboxInfo(id, f"run-{id}", "running", time.time() + ttl)
+
+    async def pin(self, image):
+        if self.fail:
+            raise self.fail
+        return f"sha256:{image}"
 
     async def create(self, spec):
         if self.fail:
@@ -338,6 +343,24 @@ def test_exec_and_files(tmp_path, monkeypatch):
         header = json.loads(base64.b64decode(r.headers["X-Skipped"]))
         assert "Set-Cookie" not in r.headers and header["truncated"] and header["total"] == 202
         assert header["names"][:2] == fake.archive.skipped[:2] and len(r.headers["X-Skipped"]) < 8000
+
+    serve(test, tmp_path)
+
+
+def test_only_the_admin_token_can_pin(tmp_path):
+    async def test(client, fake):
+        fake.add("a")
+        run = await grant(client, "a")  # 执行者和验收沙箱拿到的就是这种凭证
+        url = "/v1/images/pin"
+        for token in (run, "", ADMIN + "x", secrets.token_urlsafe(32)):
+            r = await client.post(url, headers=auth(token), json={"image": "x:1"})
+            assert r.status == 401
+        r = await client.post(url, headers=auth(ADMIN), json={"image": "x:1"})
+        assert (r.status, await r.json()) == (200, {"image": "sha256:x:1"})
+        assert (await client.post(url, headers=auth(ADMIN), json={})).status == 400
+        fake.fail = ImageNotFound("本地没有这个镜像")
+        r = await client.post(url, headers=auth(ADMIN), json={"image": "x:1"})
+        assert (r.status, (await r.json())["kind"]) == (422, "image_not_found")
 
     serve(test, tmp_path)
 

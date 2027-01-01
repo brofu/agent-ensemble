@@ -467,6 +467,9 @@ class Boxes(LocalProvider):
         super().__init__(root)
         self.boxes = {}
 
+    async def pin(self, image):
+        return image
+
     async def create(self, spec):
         id = f"sb-{secrets.token_hex(4)}"
         self.boxes[id] = SandboxInfo(id, spec.run_id, "running",

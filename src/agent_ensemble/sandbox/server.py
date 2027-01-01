@@ -26,7 +26,7 @@ from ..http_util import parse_grant
 from ..http_util import read as _read
 from ..http_util import unauthorized as _unauthorized
 from .harness import Conflict, DockerHarness
-from .provider import (RUN_ID, Isolation, PlatformError, ResourceExceeded, Resources, SandboxError,
+from .provider import (RUN_ID, ImageNotFound, Isolation, PlatformError, ResourceExceeded, Resources, SandboxError,
                        SandboxNotFound, SandboxProvider, SandboxSpec, Unsupported, workspace_path)
 
 log = logging.getLogger(__name__)
@@ -37,7 +37,8 @@ MAX_INFLIGHT = 16  # 每个沙箱同时处理的 Run 请求数
 MAX_SKIPPED_HEADER = 4000
 MAX_HARNESS_BODY = 8 * 1024 * 1024  # 运行包里有 check_files，转义后会变大
 CLEAN_INTERVAL = 30
-ERRORS = ((Conflict, 409, "conflict"), (SandboxNotFound, 404, "sandbox_not_found"), (Unsupported, 422, "unsupported"),
+ERRORS = ((Conflict, 409, "conflict"), (SandboxNotFound, 404, "sandbox_not_found"),
+          (ImageNotFound, 422, "image_not_found"), (Unsupported, 422, "unsupported"),
           (ResourceExceeded, 413, "resource_exceeded"), (PlatformError, 502, "platform_error"),
           (SandboxError, 409, "sandbox_error"))
 
@@ -139,6 +140,10 @@ class Service:
         return wrapped
 
     # ---- 管理接口 ----
+
+    async def pin(self, request: web.Request) -> web.Response:
+        body = await _json(request, {"image"})
+        return web.json_response({"image": await self.provider.pin(body["image"])})
 
     async def create(self, request: web.Request) -> web.Response:
         body = await _json(request, {"run_id", "image", "resources", "max_lifetime_s"},
@@ -378,6 +383,7 @@ def make_app(provider: SandboxProvider, admin_token: str, log_path: Path,
     app[SERVICE] = s
     one = "/v1/sandboxes/{id}"
     app.add_routes([
+        web.post("/v1/images/pin", s.admin_only(s.pin)),
         web.post("/v1/sandboxes", s.admin_only(s.create)),
         web.get("/v1/sandboxes", s.admin_only(s.list)),
         web.delete(one, s.admin_only(s.delete)),

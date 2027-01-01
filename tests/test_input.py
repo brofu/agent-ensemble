@@ -297,7 +297,7 @@ def test_version_4_database_is_upgraded(tmp_path):
     db.close()
     k = Kernel(path)
     assert k.task(1)["contract"]["goal"] == "旧任务" and k.task(1)["input"] is None
-    assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 # ---- 内核加假沙箱 ----
@@ -337,7 +337,7 @@ def test_from_new_to_diff(tmp_path):
             probed = sum("-probe-" in b["run_id"] for b in w.sb.bodies[bodies:])
             # 试跑：每项一个沙箱，原项目在先，检查文件在后
             seen = [workspace_puts(w, box) for box in list(w.sb.puts)[puts:]]
-            assert probed == 2 and seen.count([["README.md", "main.py"], ["check.py"]]) >= 2, seen
+            assert probed == 4 and seen.count([["README.md", "main.py"], ["check.py"]]) >= 2, seen
             await w.until(lambda: w.task(1)["state"] == State.DONE)
             await w.until(w.clean)
             # 执行：harness 启动前放进原项目

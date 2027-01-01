@@ -20,8 +20,9 @@ from pathlib import Path
 
 from . import egress
 from .archive import clean_archive
-from .provider import (Archive, Capabilities, ExecResult, Isolation, PlatformError, ResourceExceeded,
-                       SandboxError, SandboxInfo, SandboxNotFound, SandboxSpec, Unsupported, workspace_path)
+from .provider import (Archive, Capabilities, ExecResult, ImageNotFound, Isolation, PlatformError, ResourceExceeded,
+                       SandboxError, SandboxInfo, SandboxNotFound, SandboxSpec, Unsupported, valid_image,
+                       workspace_path)
 
 log = logging.getLogger(__name__)
 
@@ -192,6 +193,19 @@ class DockerProvider:
             raise ResourceExceeded("内存超限，沙箱已停止")
         raise SandboxNotFound("沙箱不存在或已停止")
 
+    # ---- 锁定镜像 ----
+
+    async def pin(self, image: str) -> str:
+        """返回镜像 ID。另打一个标签，重新构建后旧镜像不会变成无主镜像被清掉。标签不自动清理。"""
+        if not valid_image(image):
+            raise ValueError("image 不合法")
+        found = await self._inspect("image", "inspect", image)
+        if not found:
+            raise ImageNotFound("本地没有这个镜像")
+        id = found[0]["Id"]
+        await self._must("tag", id, f"ens-frozen:{id.removeprefix('sha256:')[:32]}")
+        return id
+
     # ---- 创建与销毁 ----
 
     async def create(self, spec: SandboxSpec) -> str:
@@ -215,7 +229,7 @@ class DockerProvider:
                 await self.destroy(info.id)
             found = await self._inspect("image", "inspect", spec.image)
             if not found:
-                raise Unsupported("本地没有这个镜像")
+                raise ImageNotFound("本地没有这个镜像")
             if found[0]["Config"].get("Volumes"):
                 raise Unsupported("镜像声明了 VOLUME，无法限制磁盘用量")
             id = f"ens-sb-{secrets.token_hex(8)}"

@@ -54,6 +54,8 @@ PROMPT = """你为一个任务起草“契约”：做什么，以及怎样算�
 规则要具体到两个人按它判会得到相同的结论。
   - kind=human：只能凭感觉判断的才用，不带 command 和 rules。
   越说不准的项，越要在 goal 或 constraints 里要求执行者交出可以核对的证据。
+- check_network：检查时要不要联网，默认 false（完全断网）。确实需要联网（例如检查前要装依赖）才设 true，\
+并在 assumptions 里说明原因；设 true 后也只能访问“环境模板”里列出的域名，结果可能随时间变化。
 - check_files：{相对 /workspace 的路径: 文本内容}。测试等检查内容放在这里，不要依赖执行者自己写的测试。\
 最多 100 个、合计 1 MiB。
 - 产物放在哪（/workspace 下的明确路径）要写进 goal 或 constraints，command 用同样的路径。
@@ -65,8 +67,9 @@ PROMPT = """你为一个任务起草“契约”：做什么，以及怎样算�
 - 沙箱里只有执行者交付的产物（放回原路径）和 check_files（后放入，覆盖同名文件）。
 - 没有产物时必须不通过。批准前会在只有 check_files 的沙箱里试跑，任何一项通过就不能批准；\
 必要时在命令前加 test -e <产物路径> && 。
+- 批准前每项试跑两次，结果不一致就不能批准。用到随机数要固定种子，不依赖当前时间和执行顺序。
 - pytest 命令一律带 --noconftest，例如 python -m pytest --noconftest -q test_x.py。
-- 沙箱里只有数据“环境模板”里列出的工具，只能联网到其中列出的域名。
+- 检查默认不能联网，只能用镜像里已有的工具（数据“环境模板”里列出的）和交付的产物。
 - command 不超过 32 KiB，长脚本放进 check_files。
 - 检查脚本要精简：共用的步骤写成函数，几项共用一个文件时用参数区分，合计尽量不超过 400 行。
 
@@ -82,7 +85,9 @@ PROJECT_PROMPT = """
 - 验收项可以加 "regression": true（只用于 program），表示原来就通过、改完仍要通过，例如已有的测试。\
 批准前它必须在原项目上通过，所以只跑现在确实能通过的部分，注意不要让它收进 check_files 里的新测试。
 - 至少要有一个不带 regression 的验收项，检查这次要做的改动。
-- 沙箱里没有安装项目的依赖，需要的话写进命令；check_files 不要无故覆盖项目里已有的文件。"""
+- 沙箱里没有安装项目的依赖。检查要用到依赖时，往往得把安装命令写进 command，这种情况可以设 check_network 为 true，\
+并在 assumptions 里说明原因。
+- check_files 不要无故覆盖项目里已有的文件。"""
 
 TOOL = {
     "name": "contract",
@@ -101,6 +106,7 @@ TOOL = {
                                "regression": {"type": "boolean", "description": "只用于带入已有项目的任务"}},
                 "required": ["id", "kind", "description"]}},
             "check_files": {"type": "object", "additionalProperties": {"type": "string"}},
+            "check_network": {"type": "boolean", "description": "检查时要不要联网，默认 false"},
             "questions": {**_TEXTS, "maxItems": MAX_QUESTIONS},
         },
         "required": ["goal", "acceptance"],

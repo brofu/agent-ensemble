@@ -35,6 +35,7 @@ MAX_PROBE = 4
 MAX_BROKEN = 3  # 同一项累计弄坏这么多次沙箱才算不通过
 COMMAND_TIMEOUT = 600
 PROBE_TIMEOUT = 60
+PROBE_RUNS = 2  # 批准前每项试跑几次，挑出时好时坏的
 LIFETIME = 3600
 SWEEP = 30  # 清理无主验收沙箱的间隔（秒）
 TAIL = 4000
@@ -76,6 +77,13 @@ class Progress:
     retry_at: float = 0
     delay: float = 0
     why: str = ""
+
+
+def template_env(profile: str) -> dict[str, Any]:
+    """按模板当前的值执行，只用于没有冻结环境的旧任务。"""
+    t = PROFILES[profile]
+    return {"image": t.image, "image_name": t.image, "egress": list(t.egress),
+            "resources": asdict(t.resources), "timeout": COMMAND_TIMEOUT}
 
 
 def _tail(data: str) -> str:
@@ -184,6 +192,7 @@ class Verifier:
         try:
             task = self.kernel.task(task_id)
             contract = task["contract"]
+            env = task["check_env"] or template_env(task["profile"])
             delivery = next(r["delivery"] for r in task["runs"] if r["id"] == run_id)
             artifacts = delivery.get("artifacts", [])
             for artifact in artifacts:  # 没有程序项也要核对，人看到的产物得是交付的那份
@@ -194,7 +203,7 @@ class Verifier:
                     continue
                 try:
                     ok, evidence = await self._check(
-                        task["profile"], str(run_id), contract, item, COMMAND_TIMEOUT, run_id, artifacts)
+                        env, str(run_id), contract, item, env["timeout"], run_id, artifacts)
                 except Unplaceable as e:
                     ok, evidence = False, {"command": item["command"], "note": str(e)}
                 except Broke as e:
@@ -211,52 +220,73 @@ class Verifier:
             pass  # 任务已经不在待验收
         except Exception as e:
             progress.why = str(e) if isinstance(e, ServiceError) else type(e).__name__
+            if isinstance(e, ServiceError) and e.kind == "image_not_found":
+                progress.why = (f"冻结的检查镜像 {env['image']}（{env['image_name']}）不在了：用 docker load / pull "
+                                f"恢复这个镜像后会自动重试；恢复不了就取消任务 {task_id} 后新建")
             progress.delay = min(progress.delay * 2 or self.config.retry_base, self.config.retry_max)
             progress.retry_at = time.monotonic() + progress.delay
             log.warning("Run %s 验收没做成，稍后重试：%s", run_id, progress.why)
 
-    async def probe(self, contract: dict[str, Any], profile: str, base: bytes | None = None,
-                    evidence: dict[str, dict] | None = None) -> list[str]:
-        """在没有产物的沙箱里执行每个程序项，返回通过了的项。
+    async def freeze(self, contract: dict[str, Any], profile: str) -> dict[str, Any]:
+        """要和契约一起冻结的检查环境。试跑和之后的验收都用它。"""
+        template = PROFILES[profile]
+        try:
+            image = (await self.d.call("sandbox", "POST", "/v1/images/pin", timeout=self.config.create_timeout,
+                                       body={"image": template.image}))["image"]
+        except ServiceError as e:
+            if e.kind != "image_not_found":
+                raise
+            raise Conflict(f"本地没有镜像 {template.image}，这次操作没有执行。请先构建它（images/build.sh）") from None
+        return {**template_env(profile), "image": image,
+                "egress": list(template.egress) if contract.get("check_network") else []}
 
-        沙箱里只有检查文件，带入项目的任务（base）还有原项目。证据按项记到 evidence。
+    async def probe(self, contract: dict[str, Any], env: dict[str, Any], base: bytes | None = None,
+                    runs: dict[str, list[tuple[bool, dict]]] | None = None) -> list[str]:
+        """在没有产物的沙箱里把每个程序项执行两次，返回有一次通过了的项。
+
+        沙箱里只有检查文件，带入项目的任务（base）还有原项目。runs 按项记下每次的结果和证据，
+        沙箱一直坏的那次没有记录。
         """
         items = [i for i in contract["acceptance"] if i["kind"] == "program"]
         limit = asyncio.Semaphore(MAX_PROBE)
 
-        async def one(item: dict[str, str]) -> bool:
+        async def one(item: dict[str, str]) -> tuple[bool, dict] | None:
             async with limit:
                 for _ in range(MAX_BROKEN):
                     with contextlib.suppress(Broke):
                         # 回归项跑的是原有的检查，给足验收时的时间
-                        timeout = COMMAND_TIMEOUT if item.get("regression") else PROBE_TIMEOUT
+                        timeout = env["timeout"] if item.get("regression") else min(PROBE_TIMEOUT, env["timeout"])
                         try:
-                            ok, found = await self._check(profile, "probe", contract, item, timeout, base=base)
+                            return await self._check(env, "probe", contract, item, timeout, base=base)
                         except Unplaceable as e:
                             raise ServiceError(str(e)) from None
-                        if evidence is not None:
-                            evidence[item["id"]] = found
-                        return ok
-                return False
+                return None
 
-        tasks = [asyncio.create_task(one(i)) for i in items]
+        tasks = [asyncio.create_task(one(i)) for i in items for _ in range(PROBE_RUNS)]
         self.probes.update(tasks)
         try:
-            passed = await asyncio.gather(*tasks)
+            results = await asyncio.gather(*tasks)
         finally:
             for task in tasks:
                 task.cancel()
             if tasks:
                 await asyncio.wait(tasks)
             self.probes.difference_update(tasks)
-        return [i["id"] for i, ok in zip(items, passed) if ok]
+        passed = []
+        for n, item in enumerate(items):
+            done = [r for r in results[n * PROBE_RUNS:(n + 1) * PROBE_RUNS] if r is not None]
+            if runs is not None:
+                runs[item["id"]] = done
+            if any(ok for ok, _ in done):
+                passed.append(item["id"])
+        return passed
 
-    async def _check(self, profile: str, label: str, contract: dict[str, Any], item: dict[str, str],
+    async def _check(self, env: dict[str, Any], label: str, contract: dict[str, Any], item: dict[str, str],
                      timeout: float, run_id: int = 0, artifacts: Sequence[dict] = (),
                      base: bytes | None = None) -> tuple[bool, dict]:
         """在全新的沙箱里放好产物和检查文件，执行一项。返回是否通过和证据。"""
         files = contract.get("check_files", {})
-        async with self._sandbox(profile, label) as (id, token):
+        async with self._sandbox(env, label) as (id, token):
             if base is not None:
                 await self._put(id, token, WORKSPACE, base)
             for artifact in artifacts:
@@ -292,14 +322,13 @@ class Verifier:
     # ---- 沙箱服务 ----
 
     @contextlib.asynccontextmanager
-    async def _sandbox(self, profile: str, label: str) -> AsyncIterator[tuple[str, str]]:
-        template = PROFILES[profile]
+    async def _sandbox(self, env: dict[str, Any], label: str) -> AsyncIterator[tuple[str, str]]:
         name = f"check-{self.kernel.instance}-{label}-{secrets.token_hex(6)}"
         self.active.add(name)
         create = asyncio.create_task(self.d.call(
             "sandbox", "POST", "/v1/sandboxes", timeout=self.config.create_timeout, body={
-                "run_id": name, "image": template.image, "resources": asdict(template.resources),
-                "egress": list(template.egress), "max_lifetime_s": LIFETIME}))
+                "run_id": name, "image": env["image"], "resources": env["resources"],
+                "egress": env["egress"], "max_lifetime_s": LIFETIME}))
         try:
             box = await asyncio.shield(create)
             token = secrets.token_urlsafe(32)

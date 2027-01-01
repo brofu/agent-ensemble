@@ -51,6 +51,7 @@ export function contractView(task, acceptance) {
   return el("div", { class: "contract" },
     el("h4", {}, "目标"), el("p", { class: "pre" }, c.goal),
     bullets("不做", c.non_goals), bullets("约束", c.constraints), bullets("假设", c.assumptions),
+    c.check_network ? el("p", { class: "warn" }, "注意：检查时会联网，结果可能随时间变化") : null,
     acceptance || grouped(c.acceptance, (i) => i.kind, GROUPS, (found) => el("ul", {}, found.map((i) =>
       el("li", {}, tag(i), i.kind === "program" ? command(i) : null, i.kind === "model" ? rulesText(i) : null)))),
     Object.entries(c.check_files || {}).map(([path, text]) =>

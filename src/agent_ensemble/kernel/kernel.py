@@ -264,8 +264,9 @@ class Kernel:
         contracts.check_complete(contract, record is not None)
         return contract
 
-    def approve(self, task_id: int, version: int, probed: str | None = None) -> None:
-        """批准指定版本的契约。版本不符说明人看到的不是最新内容。"""
+    def approve(self, task_id: int, version: int, probed: str | None = None,
+                check_env: dict[str, Any] | None = None) -> None:
+        """批准指定版本的契约。版本不符说明人看到的不是最新内容。check_env 是试跑用的环境，一起冻结。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
             _not_front(task, "批准")
@@ -273,8 +274,9 @@ class Kernel:
             self._check_approval(task, version, record)
             if probed is not None and probed != (record["sha256"] if record else ""):
                 raise Conflict("试跑期间带入的项目换过了，请重新批准")
-            self._move(db, task, State.READY, Actor.HUMAN, {"contract_version": version},
-                       require=State.PROPOSED)
+            self._move(db, task, State.READY, Actor.HUMAN,
+                       {"contract_version": version, "check_env": check_env}, require=State.PROPOSED)
+            self._save_env(db, task_id, check_env)
 
     def answer(self, task_id: int, text: str, question_id: int | None = None) -> None:
         """人答复提问。给了 question_id 就只答这一个，防止答到别的提问上。和前台代答先到先得。"""
@@ -424,8 +426,12 @@ class Kernel:
         contract: dict[str, Any] | None = None,
         lead_tier: str | None = None,
         worker_tier: str | None = None,
+        check_env: dict[str, Any] | None = None,
     ) -> None:
-        """重开失败的任务，可同时提高预算、修改契约、更换模型档位。尝试次数重新计算。"""
+        """重开失败的任务，可同时提高预算、修改契约、更换模型档位。尝试次数重新计算。
+
+        换契约就是重新冻结，check_env 是新契约试跑用的环境；不换契约时原来的环境不动。
+        """
         with self.store.write() as db:
             task = self._task(db, task_id)
             lead_tier, worker_tier = self._check_reopen(
@@ -433,9 +439,12 @@ class Kernel:
             self._check_family(db, task, budget_micros, contract)
             data = {"budget_micros": budget_micros,
                     "lead_tier": lead_tier, "worker_tier": worker_tier}
+            if contract is not None:
+                data["check_env"] = check_env
             self._move(db, task, State.READY, Actor.HUMAN, data, require=State.FAILED)
             if contract is not None:
                 self._save_contract(db, task, contract)
+                self._save_env(db, task_id, check_env)
             db.execute(
                 "UPDATE tasks SET attempts_used = 0, budget_micros = ?, lead_tier = ?,"
                 " worker_tier = ? WHERE id = ?",
@@ -883,7 +892,8 @@ class Kernel:
 
     @staticmethod
     def _view(row: sqlite3.Row) -> dict[str, Any]:
-        return {**dict(row), "contract": json.loads(row["contract"])}
+        return {**dict(row), "contract": json.loads(row["contract"]),
+                "check_env": json.loads(row["check_env"]) if row["check_env"] else None}
 
     @staticmethod
     def _task(db: sqlite3.Connection, task_id: int) -> sqlite3.Row:
@@ -916,6 +926,11 @@ class Kernel:
         Kernel._event(db, task["id"], actor, "contract",
                       data={"version": version, "contract": contract, **extra})
         return version
+
+    @staticmethod
+    def _save_env(db: sqlite3.Connection, task_id: int, check_env: dict[str, Any] | None) -> None:
+        db.execute("UPDATE tasks SET check_env = ? WHERE id = ?",
+                   (None if check_env is None else _dump(check_env), task_id))
 
     @staticmethod
     def _end_run(db: sqlite3.Connection, run_id: int, outcome: str, reason: Reason | None = None,

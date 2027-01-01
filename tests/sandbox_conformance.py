@@ -9,6 +9,7 @@ import io
 import os
 import secrets
 import socket
+import subprocess
 import tarfile
 import time
 import tracemalloc
@@ -46,6 +47,22 @@ async def sh(provider, id, script: str, timeout: float = 15, env=None):
 
 async def py(provider, id, code: str, timeout: float = 15):
     return await provider.exec(id, ["python3", "-c", code], {}, timeout)
+
+
+def build_marked(tag: str, marker: str) -> None:
+    """在小镜像上加一个标记文件，同名标签重新构建就换了内容。"""
+    context = tar_of({"Dockerfile": f"FROM {IMAGE}\nCOPY marker /marker\n".encode(), "marker": marker.encode()})
+    subprocess.run(["docker", "build", "--network", "none", "-t", tag, "-"], input=context,
+                   capture_output=True, check=True, timeout=120)
+
+
+def remove_images(*refs: str) -> None:
+    """删掉测试自己建的镜像，连同 pin 打的标签。"""
+    for ref in refs:
+        found = subprocess.run(["docker", "image", "inspect", "--format", "{{join .RepoTags \" \"}}", ref],
+                               capture_output=True, text=True, timeout=30)
+        for tag in found.stdout.split():
+            subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
 
 
 def tar_of(files: dict[str, bytes]) -> bytes:

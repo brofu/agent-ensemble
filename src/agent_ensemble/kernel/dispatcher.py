@@ -307,7 +307,10 @@ class Dispatcher:
                     method, url + path, headers=headers, json=body, allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=timeout or self.config.timeout)) as r:
                 if r.status != 200:
-                    raise ServiceError(f"{label}返回 {r.status}")
+                    kind = ""
+                    with contextlib.suppress(ValueError, AttributeError):
+                        kind = str(json.loads(await r.read()).get("kind", ""))
+                    raise ServiceError(f"{label}返回 {r.status}", kind)
                 return json.loads(await r.read())
         except TimeoutError:
             raise ServiceError(f"{label}超时") from None
@@ -706,9 +709,17 @@ class Dispatcher:
                 live.expires_at = time.time() + lifetime
             else:
                 step = "创建沙箱"
-                box = await self.call("sandbox", "POST", "/v1/sandboxes", timeout=config.create_timeout, body={
-                    "run_id": live.name, "image": profile.image, "resources": asdict(profile.resources),
-                    "egress": list(profile.egress), "max_lifetime_s": lifetime})
+                # 和检查用同一个镜像；网络仍按模板
+                image = task["check_env"]["image"] if task["check_env"] else profile.image
+                try:
+                    box = await self.call("sandbox", "POST", "/v1/sandboxes", timeout=config.create_timeout, body={
+                        "run_id": live.name, "image": image, "resources": asdict(profile.resources),
+                        "egress": list(profile.egress), "max_lifetime_s": lifetime})
+                except ServiceError as e:
+                    if e.kind == "image_not_found" and task["check_env"]:
+                        raise ServiceError(f"冻结的镜像 {image}（{task['check_env']['image_name']}）不在了。"
+                                           "恢复这个镜像，或在任务失败后带契约重开以锁定现在的镜像", e.kind) from None
+                    raise
                 live.sandbox_id, live.expires_at = box["id"], float(box["expires_at"])
                 if not self._alive(live):
                     return

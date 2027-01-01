@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import tarfile
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import aiohttp
 import pytest
@@ -15,9 +16,11 @@ from aiohttp.test_utils import TestServer
 from agent_ensemble.kernel import verifier
 from agent_ensemble.kernel.dispatcher import Config, Dispatcher
 from agent_ensemble.kernel.kernel import Kernel
+from agent_ensemble.kernel.profiles import PROFILES
 from agent_ensemble.kernel.states import State
 from agent_ensemble.sandbox.docker import DockerProvider
 from agent_ensemble.sandbox.server import make_app
+from sandbox_conformance import build_marked, remove_images
 
 pytestmark = pytest.mark.docker
 
@@ -45,13 +48,15 @@ class World:
     def __init__(self, home, kernel, checker, provider):
         self.home, self.kernel, self.verifier, self.provider = home, kernel, checker, provider
 
-    def submit(self, items, files, artifacts, *, approve=True):
+    def submit(self, items, files, artifacts, *, env=None, network=False, rebuild=None):
         """批准契约，开一次 Run，把 artifacts（名字 -> 内容或链接目标）当作 /workspace 交付。"""
         task = self.kernel.create_project("g", 1_000_000, max_attempts=1)
         acceptance = [{"id": i, "kind": "program", "description": i, "command": c} for i, c in items.items()]
         version = self.kernel.set_contract(
-            task, {"goal": "g", "acceptance": acceptance, "check_files": files})
-        self.kernel.approve(task, version)
+            task, {"goal": "g", "acceptance": acceptance, "check_files": files, "check_network": network})
+        self.kernel.approve(task, version, check_env=env)
+        if rebuild:  # 批准之后、验收之前
+            rebuild()
         run = self.kernel.start_run(task)
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode="w") as tar:
@@ -169,7 +174,62 @@ def test_probe_finds_items_that_pass_without_artifacts(tmp_path):
             items = [{"id": i, "kind": "program", "description": i, "command": c} for i, c in (
                 ("always", "true"), ("needs", "test -e out/a.txt && bash check.sh"), ("file", "bash check.sh"))]
             contract = {"goal": "g", "acceptance": items, "check_files": {"check.sh": "exit 0\n"}}
-            assert await w.verifier.probe(contract, "coding") == ["always", "file"]
+            env = await w.verifier.freeze(contract, "coding")
+            assert env["image"].startswith("sha256:") and env["egress"] == []
+            runs = {}
+            assert await w.verifier.probe(contract, env, runs=runs) == ["always", "file"]
+            assert {k: [ok for ok, _ in v] for k, v in runs.items()} == {
+                "always": [True, True], "needs": [False, False], "file": [True, True]}
+
+    asyncio.run(main())
+
+
+def test_the_frozen_image_is_used_after_a_rebuild(tmp_path, monkeypatch):
+    tag = f"ens-test-accept:{secrets.token_hex(6)}"
+    monkeypatch.setitem(PROFILES, "coding", replace(PROFILES["coding"], image=tag))
+    built = []
+
+    async def main():
+        async with world(tmp_path) as w:
+            env = await w.verifier.freeze({}, "coding")
+            built.append(env["image"])
+            assert env["image_name"] == tag
+            check = {"v": "grep -qx v1 /marker && test -f out/a.txt"}
+            task = w.submit(check, {}, {"out/a.txt": b"hi"}, env=env, rebuild=lambda: build_marked(tag, "v2"))
+            assert (await w.verdict(task))[:2] == (State.DONE, {"v": True})
+            assert (await w.verifier.freeze({}, "coding"))["image"] != env["image"]
+            built.append((await w.verifier.freeze({}, "coding"))["image"])
+
+    try:
+        build_marked(tag, "v1")
+        asyncio.run(main())
+    finally:
+        remove_images(tag, *built)
+
+
+# 连出口代理发 CONNECT：白名单之外的域名回 403，之内的不是 403（能不能连上取决于宿主机的网络）
+ONLINE = """
+import socket
+def status(host):
+    with socket.create_connection(("ens-proxy", 3128), 10) as s:
+        s.sendall(f"CONNECT {host}:443 HTTP/1.1\\r\\nHost: {host}:443\\r\\n\\r\\n".encode())
+        return s.recv(100).split()[1]
+assert status("example.com") == b"403"
+assert status("pypi.org") != b"403"
+"""
+OFFLINE = 'test "$(ls /sys/class/net)" = lo && ! getent hosts ens-proxy && test -z "$HTTPS_PROXY"'
+
+
+def test_checks_are_offline_unless_the_contract_says_otherwise(tmp_path):
+    async def main():
+        async with world(tmp_path) as w:
+            for network, expected in ((False, {"off": True, "on": False}), (True, {"off": False, "on": True})):
+                env = await w.verifier.freeze({"check_network": network}, "coding")
+                assert env["egress"] == (list(PROFILES["coding"].egress) if network else [])
+                task = w.submit({"off": OFFLINE, "on": "python3 online.py"}, {"online.py": ONLINE},
+                                {"a": b""}, env=env, network=network)
+                state, results, evidence = await w.verdict(task)
+                assert (state, results) == (State.FAILED, expected), evidence
 
     asyncio.run(main())
 

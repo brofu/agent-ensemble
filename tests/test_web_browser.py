@@ -143,10 +143,11 @@ def test_whole_flow(tmp_path):
             # 批准前的试跑和验收不在这里测（假沙箱不执行命令），换成固定结果
             verifier = s.verifier
 
-            async def probe(contract, profile, base=None, evidence=None):
+            async def probe(contract, env, base=None, runs=None):
+                runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
                 return []
 
-            async def check(profile, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
+            async def check(env, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
                 return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
                               "stdout": PAYLOAD, "stderr": ""}
 
@@ -220,10 +221,11 @@ def test_choosing_who_judges(tmp_path, monkeypatch):
             task = k.create_project("做网页", 1_000_000)
             assert k.set_contract(task, {"goal": "g", "acceptance": [program, nice, backed]}) == 2
 
-            async def probe(contract, profile, base=None, evidence=None):
+            async def probe(contract, env, base=None, runs=None):
+                runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
                 return []
 
-            async def check(profile, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
+            async def check(env, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
                 return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
                               "stdout": "", "stderr": ""}
 

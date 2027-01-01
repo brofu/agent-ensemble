@@ -28,6 +28,10 @@ class Unsupported(SandboxError):
     pass
 
 
+class ImageNotFound(Unsupported):
+    pass
+
+
 class SandboxNotFound(SandboxError):
     pass
 
@@ -66,6 +70,11 @@ class Resources:
             raise ValueError("cpus 至少为 0.01")
 
 
+def valid_image(image: object) -> bool:
+    return isinstance(image, str) and bool(image) and not image.startswith("-") and image.isprintable() \
+        and " " not in image
+
+
 @dataclass(frozen=True)
 class SandboxSpec:
     run_id: str
@@ -78,9 +87,7 @@ class SandboxSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not RUN_ID.fullmatch(self.run_id):
             raise ValueError("run_id 不合法")
-        image = self.image
-        if not isinstance(image, str) or not image or image.startswith("-") or not image.isprintable() \
-                or " " in image:
+        if not valid_image(self.image):
             raise ValueError("image 不合法")
         if not isinstance(self.resources, Resources):
             raise ValueError("resources 不合法")
@@ -133,6 +140,7 @@ def workspace_path(path: str) -> str:
 
 class SandboxProvider(Protocol):
     def capabilities(self) -> Capabilities: ...
+    async def pin(self, image: str) -> str: ...  # 返回不会再变的引用，可以当 SandboxSpec 的 image
     async def create(self, spec: SandboxSpec) -> str: ...
     async def exec(self, id: str, cmd: list[str], env: dict[str, str], timeout: float) -> ExecResult: ...
     async def put(self, id: str, path: str, archive: bytes) -> None: ...

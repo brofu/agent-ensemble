@@ -221,9 +221,9 @@ async def approve(request: web.Request) -> web.Response:
     version = (await _body(request, {"version"}))["version"]
     contract, profile = kernel.approvable(task_id, version)
     record = kernel.input(task_id)
-    await _probe(request, contract, profile, kernel.input_data(task_id))
+    env = await _probe(request, contract, profile, kernel.input_data(task_id))
     # 试跑期间契约、项目或状态变了，这里会拒绝
-    kernel.approve(task_id, version, record["sha256"] if record else "")
+    kernel.approve(task_id, version, record["sha256"] if record else "", env)
     return _task(request, task_id)
 
 
@@ -247,10 +247,11 @@ async def reopen(request: web.Request) -> web.Response:
     kernel, task_id = _target(request)
     optional = {"budget_micros", "contract", "lead_tier", "worker_tier"}
     changes = await _body(request, set(), optional)
+    env = None
     if changes.get("contract") is not None:
         profile = kernel.reopenable(task_id, **changes)
-        await _probe(request, changes["contract"], profile, kernel.input_data(task_id))
-    kernel.reopen(task_id, **changes)
+        env = await _probe(request, changes["contract"], profile, kernel.input_data(task_id))
+    kernel.reopen(task_id, **changes, check_env=env)
     return _task(request, task_id)
 
 
@@ -369,30 +370,40 @@ async def project_dashboard(request: web.Request) -> web.Response:
     return await _dashboard(request, _chat(request)[1])
 
 
-async def _probe(request: web.Request, contract: dict, profile: str, base: bytes | None) -> None:
-    """冻结之前先试跑：在没有任何产物时就能通过的程序项，判断不了做没做。
+async def _probe(request: web.Request, contract: dict, profile: str, base: bytes | None) -> dict | None:
+    """冻结之前先试跑，返回试跑用的检查环境，和契约一起冻结。
 
-    带入项目时在原项目上试跑；回归项反过来，现在就必须通过。
+    在没有任何产物时就能通过的程序项，判断不了做没做。带入项目时在原项目上试跑；回归项反过来，
+    现在就必须通过。每项跑两次，结果不一致的也不能批准。
     """
     if not (verifier := request.app.get(VERIFIER)):
-        return
-    evidence: dict[str, dict] = {}
-    passed = await verifier.probe(contract, profile, base, evidence)
+        return None
+    env = await verifier.freeze(contract, profile)
+    runs: dict[str, list[tuple[bool, dict]]] = {}
+    passed = await verifier.probe(contract, env, base, runs)
     items = [i for i in contract["acceptance"] if i["kind"] == "program"]
 
     def names(found: list[dict]) -> str:
         return "、".join(f"[{i['id']}] {i['description']}" for i in found)
 
-    if broken := [i for i in items if i.get("regression") and i["id"] not in passed]:
-        output = "".join(
-            f"\n[{i['id']}] 退出码 {e['exit_code']}" + ("，超时" if e["timed_out"] else "")
-            + f"\n{(e['stdout'] + e['stderr'])[-1000:]}"
-            for i in broken if (e := evidence.get(i["id"])))
+    def outputs(found: list[dict]) -> str:
+        return "".join(
+            f"\n[{i['id']}] 第 {n} 次{'通过' if ok else '不通过'}，退出码 {e['exit_code']}"
+            + ("，超时" if e["timed_out"] else "") + "".join(f"\n{e[k][-500:]}" for k in ("stdout", "stderr") if e[k])
+            for i in found for n, (ok, e) in enumerate(runs[i["id"]], 1))
+
+    if flaky := [i for i in items if len({ok for ok, _ in runs[i["id"]]}) > 1]:
+        raise Conflict(f"没有批准：以下验收项两次试跑结果不一致：{names(flaky)}。"
+                       "可能的原因：用了没固定种子的随机数、依赖当前时间、依赖网络、并发或执行顺序。"
+                       "请让检查结果稳定后再批准" + outputs(flaky))
+    if broken := [i for i in items if i.get("regression")
+                  and (i["id"] not in passed or len(runs[i["id"]]) < 2)]:
         raise Conflict(f"没有批准：以下回归项在原项目上就没通过：{names(broken)}。"
-                       f"回归项只能是现在就能通过的检查{output}")
+                       f"回归项只能是现在就能通过的检查{outputs(broken)}")
     if vacuous := [i for i in items if not i.get("regression") and i["id"] in passed]:
         where = "在还没做任何修改的原项目上" if base is not None else "在没有任何产物时"
         raise Conflict(f"没有批准：以下验收项{where}也能通过：{names(vacuous)}。"
                        + ("请让命令检查这次要做的改动；原本就该通过的检查请标 regression"
                           if base is not None else
                           "请让命令依赖产物，例如在前面加 test -e <产物路径> && ，改好后再批准"))
+    return env

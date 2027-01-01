@@ -104,11 +104,14 @@ class Sandbox(Service):
         self.script = submit_script
         self.tasks: set[asyncio.Task] = set()
         self.count = 0
+        self.images = {"ens-coding:dev": "sha256:coding-1", "ens-web:dev": "sha256:web-1"}  # 名字 -> 现在的 ID
+        self.gone: set[str] = set()  # 不在了的镜像
 
     def app(self):
         app = web.Application()
         one, harness = "/v1/sandboxes/{id}", "/v1/harnesses"
         app.add_routes([
+            self.route("POST", "/v1/images/pin", "pin", self.pin),
             self.route("POST", "/v1/sandboxes", "create_box", self.create),
             self.route("GET", "/v1/sandboxes", "list_boxes", self.list),
             self.route("DELETE", one, "delete_box", self.delete),
@@ -121,8 +124,20 @@ class Sandbox(Service):
         ])
         return app
 
+    def no_image(self):
+        return web.json_response({"error": "本地没有这个镜像", "kind": "image_not_found"}, status=422)
+
+    async def pin(self, request):
+        image = (await request.json())["image"]
+        id = self.images.get(image, image if image in self.images.values() else None)
+        if id is None or id in self.gone:
+            return self.no_image()
+        return web.json_response({"image": id})
+
     async def create(self, request):
         body = await request.json()
+        if body["image"] in self.gone:
+            return self.no_image()
         self.bodies.append(body)
         self.count += 1
         id = f"sb-{self.count}"

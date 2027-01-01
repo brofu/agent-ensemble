@@ -30,7 +30,7 @@ OUTCOME_NAMES = {None: "未结束", "submitted": "已交付", "failed": "失败"
                  "released": "已释放"}
 HOST, PORT = "127.0.0.1", 8700
 PROBE_WAIT = 1800  # 批准和重开要等内核试跑完验收项
-DRAFT_WAIT = 700  # 起草最多调两次模型，每次 300 秒
+DRAFT_WAIT = 1300  # 起草最多调两次模型，每次 600 秒
 UPLOAD_WAIT = 300
 OUTPUT_LINES = 10
 MOCK_NOTE = "mock：模型是假的，花费是模拟的"

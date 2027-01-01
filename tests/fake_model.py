@@ -2,7 +2,7 @@
 
 脚本是主 agent 和 worker 各一个步骤列表，每个带工具的请求取下一步：
 ("bash", {...}) 调一个工具；[(...), (...)] 并行调几个；"文字" 结束本轮；
-Fail(状态码, 内容) 返回错误；REFUSE 返回 refusal；Wait(秒, 步骤) 先等一会。
+Fail(状态码, 内容) 返回错误；REFUSE 返回 refusal；CUT 是超过输出上限被截断；Wait(秒, 步骤) 先等一会。
 步骤用完后回文字 "done"。
 """
 
@@ -17,6 +17,7 @@ from agent_ensemble.mock import message, respond
 Fail = namedtuple("Fail", "status body")
 Wait = namedtuple("Wait", "seconds step")
 REFUSE = object()
+CUT = object()
 
 SHORT = {"bash": "mcp__sandbox__bash", "read_file": "mcp__sandbox__read_file",
          "write_file": "mcp__sandbox__write_file", "edit_file": "mcp__sandbox__edit_file",
@@ -80,6 +81,8 @@ class Model:
         stop = "end_turn"
         if step is REFUSE:
             content, stop = [], "refusal"
+        elif step is CUT:
+            content, stop = [{"type": "text", "text": "写到一半"}], "max_tokens"
         elif isinstance(step, str):
             content = [{"type": "text", "text": step}]
         else:

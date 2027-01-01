@@ -103,7 +103,7 @@ def test_draft_and_revise(tmp_path):
             record = w.proxy.keys[w.d.proxy.key(1)]
             assert record["models"] == [TIERS["strong"]] and record["max_budget"] == 1.0
             (asked,) = w.proxy.asked
-            assert asked["model"] == TIERS["strong"] and asked["max_tokens"] == 16000
+            assert asked["model"] == TIERS["strong"] and asked["max_tokens"] == 48000
             assert asked["tool_choice"] == {"type": "auto"} and "thinking" not in asked
             assert "--noconftest" in asked["system"]
             data = json.loads(asked["messages"][0]["content"])

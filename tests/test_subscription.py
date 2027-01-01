@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer
 from agent_ensemble import cli, deploy, gateway
 from agent_ensemble.kernel.drafter import ATTEMPTS, PROMPT, TOOL, Inbox
 from agent_ensemble.kernel.proxy import Proxy
+from fake_model import CUT, Wait
 from test_harness import LEAD, SUBMIT, WORKER, World, reasons
 from test_mock import home  # noqa: F401  fixture
 
@@ -190,6 +191,23 @@ def test_draft_mode(tmp_path, script, calls, outcome):
         assert future.result()[0]["goal"] == CONTRACT["goal"]
     else:
         assert outcome in str(future.exception())
+
+
+def test_draft_cut_off_stops_at_once(tmp_path):
+    """回复超过输出上限：不让 CLI 反复续写花钱，并给出真正的原因。"""
+    w = Subscribed(tmp_path, worker=[CUT, Wait(20, CUT)])
+    w.inbox = InboxKernel(w)
+    w.inbox.install()
+    go(w)
+    assert reasons(w) == ["output_limit"], w.err
+    assert len(w.model.requests) <= 2  # 续写请求可能已经发出
+
+    async def told():
+        inbox = Inbox()
+        inbox.fail("output_limit", "")
+        return str(inbox.result.exception())
+
+    assert "max_tokens" in asyncio.run(told())
 
 
 def test_deploy_token_and_modes(home, monkeypatch, capsys):  # noqa: F811

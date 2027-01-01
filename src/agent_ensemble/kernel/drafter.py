@@ -27,7 +27,8 @@ from .states import State
 
 log = logging.getLogger(__name__)
 
-CALL_TIMEOUT = 300
+CALL_TIMEOUT = 600
+MAX_OUTPUT = 48_000  # 检查脚本都在契约里，比执行时的单次输出长得多
 POLL = 1  # 订阅模式下多久看一次起草容器还在不在
 ATTEMPTS = 2  # 格式不合格时让模型改一次
 MAX_QUESTIONS = 5
@@ -61,6 +62,7 @@ PROMPT = """你为一个任务起草“契约”：做什么，以及怎样算�
 - pytest 命令一律带 --noconftest，例如 python -m pytest --noconftest -q test_x.py。
 - 沙箱里只有数据“环境模板”里列出的工具，只能联网到其中列出的域名。
 - command 不超过 32 KiB，长脚本放进 check_files。
+- 检查脚本要精简：共用的步骤写成函数，几项共用一个文件时用参数区分，合计尽量不超过 400 行。
 
 有当前契约和人的意见时，按意见修改，意见没有涉及的部分不要无故改动。"""
 
@@ -103,6 +105,8 @@ class DraftFailed(Exception):
     """没有起草成，任务和契约都没变。消息给人看。"""
 
 
+CUT = ("模型的回复超过输出上限被截断（max_tokens），没有保存。"
+       "请缩小目标或减少验收项，或用 ens contract --set 手写")
 BROKE = ("任务额度已用完，无法起草。可以用 ens contract --set 手写契约；"
          "执行也要花钱，额度不够时请用更高的预算新建任务")
 
@@ -152,6 +156,8 @@ class Inbox:
             return
         if reason == "budget_exhausted":
             message = BROKE
+        elif reason == "output_limit":
+            message = CUT
         elif reason == "model_refused":
             message = "模型拒绝起草（refusal），没有保存。请检查目标和意见的内容"
         else:
@@ -229,7 +235,7 @@ class Drafter:
         d.drafts[digest] = inbox
         lifetime, id = CALL_TIMEOUT * ATTEMPTS, ""
         packet = {
-            "run_id": name, "lead_model": model, "max_output_tokens": PROFILES[task["profile"]].max_output_tokens,
+            "run_id": name, "lead_model": model, "max_output_tokens": MAX_OUTPUT,
             "draft": {"system": system, "input": data,
                       "description": TOOL["description"], "schema": TOOL["input_schema"]},
             "model": {"url": d.config.harness_model_url, "key": d.proxy.key(task["id"])},
@@ -258,20 +264,18 @@ class Drafter:
                     await d.call("sandbox", "DELETE", f"/v1/harnesses/{id}", timeout=d.config.delete_timeout)
 
     async def _ask(self, task: dict[str, Any], model: str, feedback: str) -> tuple[dict, list[str]]:
-        profile = PROFILES[task["profile"]]
         system, data, has_input = await self._brief(task, feedback)
         messages: list[dict] = [{"role": "user", "content": data}]
         for attempt in range(1, ATTEMPTS + 1):
             # 不传 thinking；当前型号强制调用工具会返回 400，所以用 auto
             reply = await self._call(task, {
-                "model": model, "max_tokens": profile.max_output_tokens, "system": system,
+                "model": model, "max_tokens": MAX_OUTPUT, "system": system,
                 "tools": [TOOL], "tool_choice": {"type": "auto"}, "messages": messages})
             stop, content = reply.get("stop_reason"), reply.get("content")
             if stop == "refusal":
                 raise DraftFailed("模型拒绝起草（refusal），没有保存。请检查目标和意见的内容")
             if stop == "max_tokens":
-                raise DraftFailed("模型的回复超过输出上限被截断（max_tokens），没有保存。"
-                                  "请缩小目标，或用 ens contract --set 手写")
+                raise DraftFailed(CUT)
             if stop not in ("tool_use", "end_turn") or not isinstance(content, list):
                 raise DraftFailed(f"模型回复异常结束（stop_reason={stop}），没有保存，请重试")
             calls = [b for b in content if b.get("type") == "tool_use"]

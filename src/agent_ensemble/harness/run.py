@@ -18,7 +18,7 @@ from pathlib import Path
 import aiohttp
 from claude_agent_sdk import (AgentDefinition, AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
                               HookMatcher, MirrorErrorMessage, ResultMessage, TextBlock,
-                              create_sdk_mcp_server, tool)
+                              UserMessage, create_sdk_mcp_server, tool)
 
 from ..gateway import TASK_HEADER
 from ..kernel.profiles import PROFILES
@@ -268,6 +268,10 @@ class Run:
             await client.query(message)
             result, refused, texts = None, False, []
             async for m in client.receive_response():
+                if (isinstance(m, UserMessage) and "Output token limit hit" in str(m.content)
+                        or isinstance(m, AssistantMessage) and m.error == "max_output_tokens"):
+                    # CLI 会让模型反复续写，截断的工具调用接不上，只是多花钱
+                    raise End("fail", "output_limit", "回复超过输出上限")
                 if isinstance(m, AssistantMessage):
                     refused |= m.stop_reason == "refusal"
                     if m.error:

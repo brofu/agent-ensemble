@@ -123,8 +123,10 @@ def _clip(text: str, limit: int) -> str:
 
 def _acceptance(data: dict[str, Any]) -> str:
     """给下一次 Run 看：每项结果、人的意见、没通过的程序项的命令和输出末尾。"""
+    kinds = data.get("kinds", {})
     text = "\n验收结果：" + "".join(
-        f"\n- [{i}] {'通过' if ok else '不通过'}：{_clip(data['items'][i], 500)}"
+        f"\n- [{i}] {'通过' if ok else '不通过'}：{'（按规则判）' if kinds.get(i) == 'model' else ''}"
+        f"{_clip(data['items'][i], 500)}"
         for i, ok in data["results"].items())
     if data.get("comment"):
         text += "\n人的意见：" + _clip(data["comment"], HISTORY_LIMIT)

@@ -180,6 +180,43 @@ class Kernel:
                 self._notify(db, task, "drafted", {"questions": [_clip(q) for q in questions]})
             return version
 
+    def assign(self, task_id: int, version: int, items: dict[str, Any]) -> None:
+        """人在批准前改某几项由谁判。要么全部改成、产生一个新版本，要么什么都不改。
+
+        items 是 {验收项 id: {"kind": "human"} 或 {"kind": "model", "rules": 规则}}。
+        """
+        _positive("version", version)
+        if not isinstance(items, dict) or not items:
+            raise ValueError('items 必须是 {验收项 id: {"kind": ...}}，至少改一项')
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            _not_front(task, "改验收项")
+            if task["state"] != State.PROPOSED:
+                raise Conflict(f"任务当前是 {task['state']}，只有 {State.PROPOSED} 的任务能改由谁判")
+            if task["contract_version"] != version:
+                raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
+            contract = json.loads(task["contract"])
+            found = {i["id"]: i for i in contract["acceptance"]}
+            changes = {}
+            for id, wanted in items.items():
+                if id not in found:
+                    raise ValueError(f"没有验收项 {id}，请按当前版本里的验收项 id 修改")
+                kind = wanted.get("kind") if isinstance(wanted, dict) else None
+                if kind == "program":
+                    raise ValueError(f"验收项 {id} 不能直接改成 program：没有可用的检查程序。"
+                                     "请重新起草（draft），在意见里说明怎么用程序检查")
+                if kind not in ("model", "human") or set(wanted) != {"kind"} | contracts.EXTRA[kind]:
+                    raise ValueError(f'验收项 {id} 只能改成 {{"kind": "human"}} 或 {{"kind": "model", "rules": 规则}}')
+                old = found[id]
+                new = {**{k: old[k] for k in ("id", "description")}, **wanted}
+                if new == old:
+                    raise ValueError(f"验收项 {id} 没有变化，请从 items 里去掉")
+                changes[id] = {"from": old["kind"], "to": kind}
+                found[id] = new
+            contract["acceptance"] = list(found.values())
+            contracts.check_shape(contract)
+            self._save_contract(db, task, contract, changes=changes)
+
     def set_input(self, task_id: int, sha256: str, size: int, files: int, context: list[str]) -> None:
         """记录带入的项目。批准前可以换，批准后冻结。归档要先放到 input_path。"""
         with self.store.write() as db:
@@ -702,7 +739,7 @@ class Kernel:
     # ---- 验收 ----
 
     def record_checks(self, run_id: int, results: dict[str, bool], evidence: Any = None) -> State:
-        """验收程序记录程序项结果。有不通过的就算失败；全过且有人工项则等人判定。"""
+        """验收程序记录程序项结果。有不通过的就算失败；全过且有要人判的项则等人判定。"""
         _positive("Run 编号", run_id)
         with self.store.write() as db:
             run = db.execute("SELECT task_id FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -712,12 +749,13 @@ class Kernel:
             self._accepting(db, task, run_id)
             if self._checked(db, run_id):
                 raise Conflict("这次 Run 的程序项结果已经记录过")
-            items = self._items(task, "program", results)
-            data = {"results": results, "evidence": evidence, "items": items}
+            contract = json.loads(task["contract"])
+            programs = [i for i in contract["acceptance"] if i["kind"] == "program"]
+            data = {"results": results, "evidence": evidence, **self._items(programs, "程序项", results)}
             if not all(results.values()):
                 return self._retry_or_fail(
                     db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
-            if any(i["kind"] == "human" for i in json.loads(task["contract"])["acceptance"]):
+            if contracts.judged(contract):
                 self._event(db, task["id"], Actor.VERIFIER, "checked", data, run_id)
                 self._notify(db, task, "review")
                 return State.ACCEPTING
@@ -737,11 +775,11 @@ class Kernel:
             self._accepting(db, task, run_id)
             if not self._checked(db, run_id):
                 raise Conflict("程序项还没有验收完")
-            items = self._items(task, "human", results)
+            items = self._items(contracts.judged(json.loads(task["contract"])), "人工项", results)
             passed = all(results.values())
             if not passed:
                 _nonempty("意见（判为不通过时必填）", comment)
-            data = {"results": results, "items": items, "comment": comment}
+            data = {"results": results, **items, "comment": comment}
             self._event(db, task["id"], Actor.HUMAN, "reviewed", data, run_id)
             if passed:
                 self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
@@ -772,15 +810,13 @@ class Kernel:
                           (run_id,)).fetchone() is not None
 
     @staticmethod
-    def _items(task: sqlite3.Row, kind: str, results: Any) -> dict[str, str]:
-        """结果必须与这一类验收项一一对应。返回 {id: 描述}。"""
-        items = {i["id"]: ("（回归）" if i.get("regression") else "") + i["description"]
-                 for i in json.loads(task["contract"])["acceptance"] if i["kind"] == kind}
+    def _items(expected: list[dict], label: str, results: Any) -> dict[str, dict[str, str]]:
+        """结果必须与这些验收项一一对应。返回记进事件的描述和类别。"""
+        items = {i["id"]: ("（回归）" if i.get("regression") else "") + i["description"] for i in expected}
         if not isinstance(results, dict) or set(results) != set(items) \
                 or not all(type(v) is bool for v in results.values()):
-            label = "程序项" if kind == "program" else "人工项"
             raise ValueError(f"结果必须与契约的{label}一一对应，值为 true 或 false")
-        return items
+        return {"items": items, "kinds": {i["id"]: i["kind"] for i in expected}}
 
     # ---- 查询 ----
 
@@ -873,7 +909,7 @@ class Kernel:
 
     @staticmethod
     def _save_contract(db: sqlite3.Connection, task: sqlite3.Row, contract: dict[str, Any],
-                       actor: Actor = Actor.HUMAN, **extra: str) -> int:
+                       actor: Actor = Actor.HUMAN, **extra: Any) -> int:
         version = task["contract_version"] + 1
         db.execute("UPDATE tasks SET contract = ?, contract_version = ? WHERE id = ?",
                    (_dump(contract), version, task["id"]))

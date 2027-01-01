@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import project
+from .kernel import contract as contracts
 from .kernel.profiles import TIERS
 
 MAX_USAGE = 2.0
@@ -163,8 +164,10 @@ def acceptance(t: dict[str, Any], run_id: int) -> tuple[dict, dict, dict, str]:
 
 def show_acceptance(t: dict[str, Any], run_id: int) -> None:
     results, evidence, items, comment = acceptance(t, run_id)
+    kinds = {k: v for e in t["events"] if e["run_id"] == run_id for k, v in e["data"].get("kinds", {}).items()}
     for id, ok in results.items():
-        print(f"    验收 [{clean(id)}] {'通过' if ok else '不通过'}  {clean(items.get(id, ''))}")
+        mark = "（按规则判）" if kinds.get(id) == "model" else ""
+        print(f"    验收 [{clean(id)}] {'通过' if ok else '不通过'}  {mark}{clean(items.get(id, ''))}")
         if ok or not (e := evidence.get(id)):
             continue
         if "exit_code" in e:
@@ -183,7 +186,15 @@ def judging(t: dict[str, Any]) -> tuple[int, list[dict]] | None:
     run_id = t["runs"][-1]["id"]
     if not any(e["kind"] == "checked" and e["run_id"] == run_id for e in t["events"]):
         return None
-    return run_id, [i for i in t["contract"]["acceptance"] if i["kind"] == "human"]
+    return run_id, contracts.judged(t["contract"])
+
+
+def show_to_judge(items: list[dict]) -> None:
+    for item in items:
+        mark = "（按规则判）" if item["kind"] == "model" else ""
+        print(f"    待你判定 [{clean(item['id'])}] {clean(item['description'])}{mark}")
+        if mark:
+            print("      规则：" + clean(item["rules"]).replace("\n", "\n        "))
 
 
 def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
@@ -192,7 +203,12 @@ def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
     for key, label in (("non_goals", "不做"), ("constraints", "约束"), ("assumptions", "假设")):
         rows += [f"{label}：{text}" for text in c.get(key, [])]
     for item in c.get("acceptance", []):
-        check = f"  $ {item['command']}" if item["kind"] == "program" else "  （由你判断）"
+        if item["kind"] == "program":
+            check = f"  $ {item['command']}"
+        elif item["kind"] == "model":
+            check = f"  （按规则判，模型评判还没接上，由你判断）\n规则：{item['rules']}"
+        else:
+            check = "  （由你判断）"
         mark = "（回归）" if item.get("regression") else ""
         rows.append(f"验收 [{item['id']}] {mark}{item['description']}{check}")
     if not c.get("acceptance"):
@@ -240,8 +256,7 @@ def show(t: dict[str, Any]) -> None:
                       else f"    未完成的产物没能保存：{e['data']['error']}")
         show_acceptance(t, r["id"])
     if waiting := judging(t):
-        for item in waiting[1]:
-            print(f"  待你判定 [{clean(item['id'])}] {clean(item['description'])}")
+        show_to_judge(waiting[1])
         print(f"  判定：ens accept T{t['id']}，或 ens reject T{t['id']} \"意见\"")
     diff_hint(t)
     print("历史")
@@ -250,6 +265,9 @@ def show(t: dict[str, Any]) -> None:
             continue
         if e["kind"] == "contract":
             what = f"契约改为第 {e['data']['version']} 版"
+            if changes := e["data"].get("changes"):
+                what += "（改由谁判：" + "，".join(
+                    f"{clean(i)} {c['from']} -> {c['to']}" for i, c in changes.items()) + "）"
         elif e["kind"] == "input":
             what = f"带入项目（{e['data']['files']} 个文件，sha256 {e['data']['sha256'][:12]}）"
         elif e["kind"] == "checked":
@@ -499,8 +517,7 @@ def accept(a: argparse.Namespace) -> None:
     print(line(t))
     show_delivery(run_id, t["runs"][-1]["delivery"])
     show_acceptance(t, run_id)
-    for item in items:
-        print(f"    待你判定 [{clean(item['id'])}] {clean(item['description'])}")
+    show_to_judge(items)
     if not a.yes:
         try:
             confirmed = input("把以上人工项全部判为通过？[y/N] ").strip().lower() == "y"

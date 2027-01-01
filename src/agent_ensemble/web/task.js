@@ -25,17 +25,34 @@ function bullets(title, items) {
   return items?.length ? [el("h4", {}, title), el("ul", {}, items.map((t) => el("li", {}, t)))] : [];
 }
 
-export function contractView(task) {
+const KINDS = { program: "程序", model: "模型按规则", human: "你来判" };
+const GROUPS = { program: "程序检查", model: "模型按规则", human: "由你判断" };
+const JUDGED = { program: "程序检查", model: "按规则判", human: "由你判断" };
+const NO_MODEL = "模型评判还没接上，请按规则判";
+
+const tag = (i) => (i.regression ? "（回归）" : "") + i.description;
+const command = (i) => el("details", {}, el("summary", {}, "命令"), el("pre", {}, i.command));
+const rulesText = (i) => el("p", { class: "pre muted" }, `规则：${i.rules}`);
+
+/** 要人判的项。模型评判还没接上，model 项也由人判。 */
+const judged = (c) => c.acceptance.filter((i) => i.kind !== "program");
+
+/** 按三类分组，每类一个小标题；空的不显示。 */
+function grouped(items, kindOf, titles, render) {
+  return Object.entries(titles).flatMap(([kind, title]) => {
+    const found = items.filter((i) => kindOf(i) === kind);
+    return found.length ? [el("h4", {}, title), render(found)] : [];
+  });
+}
+
+/** acceptance 是批准卡片里可以改类别的验收项，不给就只展示。 */
+export function contractView(task, acceptance) {
   const c = task.contract;
-  const programs = c.acceptance.filter((i) => i.kind === "program");
-  const humans = c.acceptance.filter((i) => i.kind === "human");
-  const tag = (i) => (i.regression ? "（回归）" : "") + i.description;
   return el("div", { class: "contract" },
     el("h4", {}, "目标"), el("p", { class: "pre" }, c.goal),
     bullets("不做", c.non_goals), bullets("约束", c.constraints), bullets("假设", c.assumptions),
-    programs.length ? [el("h4", {}, "程序检查"), el("ul", {}, programs.map((i) =>
-      el("li", {}, tag(i), el("details", {}, el("summary", {}, "命令"), el("pre", {}, i.command)))))] : [],
-    humans.length ? [el("h4", {}, "由你判断"), el("ul", {}, humans.map((i) => el("li", {}, tag(i))))] : [],
+    acceptance || grouped(c.acceptance, (i) => i.kind, GROUPS, (found) => el("ul", {}, found.map((i) =>
+      el("li", {}, tag(i), i.kind === "program" ? command(i) : null, i.kind === "model" ? rulesText(i) : null)))),
     Object.entries(c.check_files || {}).map(([path, text]) =>
       el("details", {}, el("summary", {}, `检查文件 ${path}`), el("pre", {}, text))),
     task.input ? el("p", { class: "muted" },
@@ -60,6 +77,42 @@ function cancelButton(task, refresh) {
   }, { kind: "danger" });
 }
 
+/** 一条验收项的“由谁判”。how 是上次没起草成时填过的检查办法。 */
+function kindField(item, name, how) {
+  const choices = Object.entries(KINDS).map(([value, label]) =>
+    el("label", { class: "choice" }, el("input", { type: "radio", name, value }), label));
+  const rules = el("textarea", { rows: "3", maxlength: "8000" });
+  rules.value = item.rules || "";
+  const original = rules.value;
+  const method = el("textarea", { rows: "2" });
+  method.value = how || "";
+  const rulesLabel = el("label", {}, "判定规则（看什么、怎样算过）", rules);
+  const methodLabel = el("label", {}, "怎么用程序检查", method);
+  const slow = el("p", { class: "muted" }, "保存时会请模型按说明重新起草，需要等几分钟。");
+  const notYet = el("p", { class: "muted" }, "模型评判还没接上，暂时由你按规则判。");
+  const vague = el("p", { class: "muted" }, "不再由程序检查，结果会变得不那么确定。");
+  const chosen = () => choices.find((c) => c.firstChild.checked).firstChild.value;
+  const sync = () => {
+    const kind = chosen();
+    rulesLabel.hidden = notYet.hidden = kind !== "model";
+    methodLabel.hidden = slow.hidden = kind !== "program" || item.kind === "program";
+    vague.hidden = kind === "program" || item.kind !== "program";
+  };
+  const first = how !== undefined && item.kind !== "program" ? "program" : item.kind;
+  choices[Object.keys(KINDS).indexOf(first)].firstChild.checked = true;
+  sync();
+  const node = el("fieldset", { class: "kind", onchange: sync }, el("legend", {}, tag(item)),
+    el("div", { role: "radiogroup", "aria-label": "由谁判" }, el("p", { class: "muted" }, "由谁判"), choices),
+    item.kind === "program" ? command(item) : null, rulesLabel, notYet, methodLabel, slow, vague);
+  /** 和现在的契约不同才返回改动。 */
+  const change = () => {
+    const kind = chosen();
+    if (kind === item.kind && (kind !== "model" || rules.value === original)) return null;
+    return { item, kind, rules: rules.value, how: method.value };
+  };
+  return { item, node, change };
+}
+
 function approvalCard(task, questions, refresh, drafted) {
   const version = task.contract_version;
   const ready = task.contract.acceptance.length > 0;
@@ -68,6 +121,7 @@ function approvalCard(task, questions, refresh, drafted) {
   const edit = el("div", { class: "edit", hidden: ready },
     el("label", {}, ready ? "修改意见（要回答模型的问题也写在这里）" : "补充意见（可以不填）", feedback),
     button(ready ? "提交修改意见" : "让模型起草", async () => {
+      if (node.dataset.dirty) throw new Error("“由谁判”有没保存的改动，请先保存或改回去");
       if (ready && !feedback.value.trim()) throw new Error("请先填写修改意见");
       const result = await api("POST", `/v1/tasks/${task.id}/draft`, { version, feedback: feedback.value });
       drafted.set(`${task.id}:${result.contract_version}`, result.questions);
@@ -78,6 +132,56 @@ function approvalCard(task, questions, refresh, drafted) {
     await api("POST", `/v1/tasks/${task.id}/approve`, { version });  // 只批准眼前这一版
     refresh();
   }, { kind: "primary", busy: "正在试跑验收项，可能要几分钟，请不要关闭页面……" });
+  const noteKey = `note:${task.id}`;  // 上次只存下了一部分
+  const note = drafted.get(noteKey);
+  const fields = ready ? task.contract.acceptance.map((item, n) =>
+    kindField(item, `kind-${task.id}-${version}-${n}`, note?.hows[item.id])) : [];
+  const changed = () => fields.map((f) => f.change()).filter(Boolean);
+  const lock = (on) => {
+    for (const f of fields) f.node.disabled = on;
+    edit.inert = on;
+  };
+  const save = button("保存改动", async () => {
+    const changes = changed();
+    for (const c of changes) {
+      if (c.kind === "model" && !c.rules.trim()) throw new Error(`请填写“${c.item.description}”的判定规则`);
+      if (c.kind === "program" && !c.how.trim()) throw new Error(`请说明“${c.item.description}”怎么用程序检查`);
+    }
+    const others = changes.filter((c) => c.kind !== "program");
+    const programs = changes.filter((c) => c.kind === "program");
+    const named = (list) => list.map((c) => `“${c.item.description}”`).join("、");
+    node.dataset.saving = "1";  // 存到一半时不换卡片
+    lock(true);
+    try {
+      let at = version;
+      if (others.length) {
+        const items = Object.fromEntries(others.map((c) =>
+          [c.item.id, c.kind === "model" ? { kind: c.kind, rules: c.rules } : { kind: c.kind }]));
+        at = (await api("POST", `/v1/tasks/${task.id}/kinds`, { version, items })).contract_version;
+        drafted.set(`${task.id}:${at}`, questions || []);
+      }
+      drafted.delete(noteKey);
+      if (programs.length) {
+        const feedback = "把下面这些验收项改为程序检查（kind=program），按人的说明写 command，需要的检查内容放进 check_files：\n"
+          + programs.map((c) => `- [${c.item.id}] ${c.item.description}\n  怎么检查：${c.how}`).join("\n");
+        try {
+          const result = await api("POST", `/v1/tasks/${task.id}/draft`, { version: at, feedback });
+          drafted.set(`${task.id}:${result.contract_version}`, result.questions);
+        } catch (e) {
+          if (!others.length) throw e;
+          drafted.set(noteKey, {
+            hows: Object.fromEntries(programs.map((c) => [c.item.id, c.how])),
+            message: `${named(others)}的改动已保存为第 ${at} 版。${named(programs)}改成程序检查还没有做成：${e.message}`,
+          });
+        }
+      }
+      node.dataset.version = node.dataset.dirty = "";  // 自己要来的新版本，直接换上
+    } finally {
+      node.dataset.saving = "";
+      lock(false);
+    }
+    refresh();
+  }, { kind: "primary", busy: "正在保存；改成程序检查的项要等模型重新起草，可能要几分钟……" });
   let status = null;
   if (!ready) {
     status = failure?.kind === "draft_failed"
@@ -85,23 +189,35 @@ function approvalCard(task, questions, refresh, drafted) {
       : el("p", { class: "muted" }, "契约正在起草。模型起草完会出现在这里。");
   }
   const node = card(`${ready ? "待批准" : "起草中"}：${goalLine(task)}`, task,
-    ready ? contractView(task) : status,
+    ready ? contractView(task, grouped(fields, (f) => f.item.kind, GROUPS, (found) => found.map((f) => f.node))) : status,
     ready ? el("p", { class: "muted" },
       `契约第 ${version} 版 · 模型档位：${TIERS[task.lead_tier]} / ${TIERS[task.worker_tier]}`) : null,
     questions?.length ? [el("h4", {}, "起草时模型的问题"), el("ul", {}, questions.map((q) => el("li", {}, q)))] : null,
+    note ? el("p", { class: "error", role: "alert" }, note.message) : null,
     el("div", { class: "actions" },
-      ready ? approve : null,
+      ready ? [approve, save] : null,
       ready ? button("要求修改", () => { edit.hidden = !edit.hidden; if (!edit.hidden) feedback.focus(); }) : null,
       cancelButton(task, refresh)),
     edit);
   node.dataset.version = ready ? String(version) : "";
+  const update = () => {
+    const dirty = changed().length > 0;
+    approve.hidden = dirty;
+    save.hidden = !dirty;
+    node.dataset.dirty = dirty ? "1" : "";
+  };
+  node.addEventListener("input", update);
+  node.addEventListener("change", update);
+  update();
   return node;
 }
 
 /** 契约换了版本：旧卡片不能再批准，等人点开新版本。 */
 function staleApproval(node, version, rebuild) {
   const shown = node.dataset.version;
-  if (!shown || shown === String(version)) return false;
+  if (node.dataset.saving) return true;
+  if (!shown) return false;
+  if (shown === String(version)) return Boolean(node.dataset.dirty);  // 有没保存的改动时不重建
   node.rebuild = rebuild;
   for (const b of node.querySelectorAll("button.primary, .edit button")) {
     b.disabled = true;
@@ -117,7 +233,7 @@ function staleApproval(node, version, rebuild) {
         node.replaceWith(next);
       } }, "查看新版本")));
   }
-  notice.firstChild.textContent = `契约已更新到第 ${version} 版，这里显示的是旧版，不能再批准。`;
+  notice.firstChild.textContent = `契约已更新到第 ${version} 版，这里显示的是旧版，不能再批准或保存改动。`;
   return true;
 }
 
@@ -129,20 +245,21 @@ function checkedRun(task) {
 
 /** 某次 Run 的验收记录。 */
 function acceptance(task, run) {
-  const found = { results: {}, evidence: {}, items: {}, comment: "" };
+  const found = { results: {}, evidence: {}, items: {}, kinds: {}, comment: "" };
   for (const e of task.events) {
     if (e.run_id !== run.id || !e.data.results) continue;
     Object.assign(found.results, e.data.results);
     Object.assign(found.evidence, e.data.evidence || {});
     Object.assign(found.items, e.data.items || {});
+    Object.assign(found.kinds, e.data.kinds || {});
     found.comment = e.data.comment || found.comment;
   }
   return found;
 }
 
 function acceptanceView(task, run) {
-  const { results, evidence, items, comment } = acceptance(task, run);
-  const rows = Object.entries(results).map(([id, ok]) => {
+  const { results, evidence, items, kinds, comment } = acceptance(task, run);
+  const row = ([id, ok]) => {
     const e = evidence[id];
     return el("li", {}, el("span", { class: ok ? "pass" : "fail" }, ok ? "通过" : "不通过"), " ", items[id] || id,
       e ? el("details", {}, el("summary", {}, "命令和输出"),
@@ -151,24 +268,30 @@ function acceptanceView(task, run) {
           e.exit_code === undefined ? "" : `退出码 ${e.exit_code}${e.timed_out ? "，超时" : ""}`,
           e.note, e.stdout, e.stderr,
         ].filter(Boolean).join("\n"))) : null);
-  });
-  return rows.length ? el("div", {}, el("h4", {}, "验收结果"), el("ul", { class: "results" }, rows),
+  };
+  // 旧记录没有类别：带证据的是程序项
+  const kindOf = ([id]) => kinds[id] || (evidence[id] ? "program" : "human");
+  const rows = Object.entries(results);
+  return rows.length ? el("div", {}, el("h4", {}, "验收结果"),
+    grouped(rows, kindOf, JUDGED, (found) => el("ul", { class: "results" }, found.map(row))),
     comment ? el("p", { class: "pre" }, `你的意见：${comment}`) : null) : null;
 }
 
 function reviewCard(task, run, refresh) {
-  const humans = task.contract.acceptance.filter((i) => i.kind === "human");
   const comment = el("textarea", { rows: "2" });
-  const choices = humans.map((item, n) => {
+  const choices = judged(task.contract).map((item, n) => {
     const name = `review-${task.id}-${run.id}-${n}`;
     const radio = (label) => el("label", { class: "choice" }, el("input", { type: "radio", name }), label);
     const pass = radio("通过"), fail = radio("不通过");
-    return { item, pass, fail, node: el("fieldset", {}, el("legend", {}, item.description), pass, fail) };
+    const rules = item.kind === "model"
+      ? [el("p", { class: "muted" }, NO_MODEL), rulesText(item)] : null;
+    return { item, pass, fail, node: el("fieldset", {}, el("legend", {}, item.description), rules, pass, fail) };
   });
   return card(`待判定：${goalLine(task)}`, task,
     deliveryView(task, run),
     acceptanceView(task, run),
-    el("h4", {}, "请逐项判定"), choices.map((c) => c.node),
+    el("h4", {}, "请逐项判定"),
+    grouped(choices, (c) => c.item.kind, JUDGED, (found) => found.map((c) => c.node)),
     el("label", {}, "意见（有不通过时必填，会交给下一次执行）", comment),
     el("div", { class: "actions" },
       button("提交判定", async () => {
@@ -328,7 +451,10 @@ export function deliveryView(task, run) {
 function eventText(e) {
   const d = e.data;
   if (e.kind === "created") return "建立任务";
-  if (e.kind === "contract") return `契约改为第 ${d.version} 版`;
+  if (e.kind === "contract") {
+    const changes = Object.entries(d.changes || {}).map(([id, c]) => `${id} ${KINDS[c.from]} → ${KINDS[c.to]}`);
+    return `契约改为第 ${d.version} 版${changes.length ? `（改由谁判：${changes.join("，")}）` : ""}`;
+  }
   if (e.kind === "input") return `带入项目（${d.files} 个文件）`;
   if (e.kind === "checked") return "程序项验收完，等人判定";
   if (e.kind === "reviewed") return `判定${Object.values(d.results).every(Boolean) ? "通过" : "不通过"}`;

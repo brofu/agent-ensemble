@@ -322,10 +322,122 @@ async function dashboard(browser) {
   assert.strictEqual(await rows.count(), expected.rows - 1);
 }
 
+/** 批准前改由谁判：改类别、填规则、重新起草、旧卡片、判定带 model 项的任务。 */
+async function kinds(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/t/${TASK}`);
+  const card = page.locator("article.decide");
+  const item = (name) => card.getByRole("group", { name });
+  const pick = (name, kind) => item(name).getByRole("radio", { name: kind }).check();
+  const picked = (name, kind) => item(name).getByRole("radio", { name: kind }).isChecked();
+  const approve = card.getByRole("button", { name: "批准" });
+  const save = card.getByRole("button", { name: "保存改动" });
+  const rules = (name) => item(name).getByLabel("判定规则");
+  const method = (name) => item(name).getByLabel("怎么用程序检查");
+
+  await item("能运行").waitFor();
+  assert(await picked("能运行", "程序") && await picked("好看", "你来判") && await picked("有依据", "模型按规则"));
+  assert.strictEqual(await rules("有依据").inputValue(), PAYLOAD);  // 规则里的 HTML 只当文字
+  assert(!await rules("好看").isVisible() && !await method("能运行").isVisible());
+  assert(await approve.isVisible() && !await save.isVisible());
+  await inert(page);
+
+  await pick("好看", "模型按规则");
+  assert(!await approve.isVisible() && await save.isVisible());
+  await save.click();
+  await card.getByRole("alert").filter({ hasText: "判定规则" }).waitFor();
+  await rules("好看").fill("配色不超过三种 " + PAYLOAD);
+  // 没保存的改动不会被修改意见冲掉
+  await card.getByRole("button", { name: "要求修改" }).click();
+  await card.getByLabel("修改意见").fill("别的意见");
+  await card.getByRole("button", { name: "提交修改意见" }).click();
+  await card.getByRole("alert").filter({ hasText: "有没保存的改动" }).waitFor();
+  await card.getByRole("button", { name: "要求修改" }).click();
+  await pick("能运行", "你来判");
+  await item("能运行").getByText("不那么确定").waitFor();
+  await pick("能运行", "程序");
+  assert(!await item("能运行").getByText("不那么确定").isVisible());
+  await shots(page, "12-kinds");
+  await page.waitForTimeout(3500);  // 刷新过后填的还在
+  assert.strictEqual(await rules("好看").inputValue(), "配色不超过三种 " + PAYLOAD);
+  await save.click();
+  await card.getByText("契约第 3 版").waitFor();
+  assert(await approve.isVisible() && !await save.isVisible() && await picked("好看", "模型按规则"));
+  // 改回原样就又能批准
+  await pick("好看", "你来判");
+  assert(!await approve.isVisible());
+  await pick("好看", "模型按规则");
+  assert(await approve.isVisible());
+
+  // 又有改成程序的、又有别的：先存别的，重新起草没成要看得出
+  await pick("好看", "程序");
+  await item("好看").getByText("需要等几分钟").waitFor();
+  await pick("有依据", "你来判");
+  await save.click();
+  await card.getByRole("alert").filter({ hasText: "怎么用程序检查" }).waitFor();
+  await method("好看").fill("数一数样式表里的颜色");
+  await need("hold_draft");
+  await save.click();
+  await card.getByRole("status").waitFor();
+  await page.waitForTimeout(3500);  // 别的改动已经成了新版本，等起草时卡片不换
+  assert.strictEqual(await card.locator(".stale").count(), 0);
+  assert(await card.getByRole("status").isVisible() && await method("好看").isDisabled());
+  await need("fail_draft");
+  await card.getByRole("alert").filter({ hasText: "已保存为第 4 版" }).waitFor();
+  const note = await card.getByRole("alert").innerText();
+  assert(note.includes("“有依据”的改动已保存") && note.includes("“好看”改成程序检查还没有做成"), note);
+  assert(await picked("有依据", "你来判") && await picked("好看", "程序"));
+  assert.strictEqual(await method("好看").inputValue(), "数一数样式表里的颜色");
+  assert(!await approve.isVisible());
+  assert(errors.every((e) => e.includes("502")), errors.join("\n"));
+  errors.length = 0;
+  await need("good_draft");
+  await save.click();
+  await card.getByText("契约第 5 版").waitFor();
+  assert(await picked("好看", "程序") && await approve.isVisible());
+  assert.strictEqual(await card.getByRole("alert").count(), 0);
+
+  // 旧版本的卡片不能保存改动
+  await pick("有依据", "模型按规则");
+  await rules("有依据").fill("旧卡片上填的");
+  await need("bump");
+  await card.locator(".stale").waitFor();
+  assert(await save.isDisabled());
+  assert.strictEqual(await rules("有依据").inputValue(), "旧卡片上填的");
+  await rules("有依据").fill("再改一下");
+  assert(await save.isDisabled() && !await approve.isVisible());
+  await card.getByRole("button", { name: "查看新版本" }).click();
+  await card.getByText("契约第 6 版").waitFor();
+  await pick("有依据", "模型按规则");
+  await rules("有依据").fill("摘录出现在原文里 " + PAYLOAD);
+  await page.setViewportSize(PHONE);
+  await noSideScroll(page, "改类别");
+  await save.click();
+  await card.getByText("契约第 7 版").waitFor();
+  await approve.click();
+  await page.locator("h1 .badge", { hasText: "就绪" }).waitFor();
+
+  await need("deliver");
+  await card.getByText("待判定").waitFor();
+  assert((await card.innerText()).includes("模型评判还没接上，请按规则判"));
+  assert((await card.innerText()).includes("摘录出现在原文里 " + PAYLOAD));
+  await card.getByRole("heading", { name: "按规则判" }).last().waitFor();
+  await noSideScroll(page, "判定");
+  await inert(page);
+  await shots(page, "13-judge-rules");
+  await card.getByRole("radio", { name: "通过", exact: true }).check();
+  await card.getByRole("button", { name: "提交判定" }).click();
+  await page.locator("h1 .badge", { hasText: "完成" }).waitFor();
+  const results = page.locator("article.card", { hasText: "第 1 次执行" });
+  await results.getByRole("heading", { name: "按规则判" }).waitFor();
+  await results.getByRole("heading", { name: "程序检查" }).waitFor();
+  await inert(page);
+}
+
 (async () => {
   const browser = await chromium.launch();
   try {
-    await { flow, stale, preview, answers, dashboard }[SCENARIO](browser);
+    await { flow, stale, preview, answers, dashboard, kinds }[SCENARIO](browser);
     assert.deepStrictEqual(errors, []);
   } finally {
     await browser.close();

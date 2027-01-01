@@ -202,6 +202,57 @@ def test_changed_contract_cannot_be_approved_from_the_old_card(tmp_path):
     asyncio.run(asyncio.wait_for(main(), 90))
 
 
+def test_choosing_who_judges(tmp_path, monkeypatch):
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(dispatching.Dispatcher, "_schedule", idle)  # Run 由测试自己开
+    program = {"id": "t", "kind": "program", "description": "能运行", "command": "test -e site"}
+    nice = {"id": "n", "kind": "human", "description": "好看"}
+    backed = {"id": "b", "kind": "model", "description": "有依据", "rules": PAYLOAD}
+    redrafted = {"goal": "g", "acceptance": [
+        program, {"id": "n", "kind": "program", "description": "好看", "command": "test -e colors"},
+        {"id": "b", "kind": "human", "description": "有依据"}]}
+
+    async def main():
+        async with stack(tmp_path) as s:
+            k = s.kernel
+            task = k.create_project("做网页", 1_000_000)
+            assert k.set_contract(task, {"goal": "g", "acceptance": [program, nice, backed]}) == 2
+
+            async def probe(contract, profile, base=None, evidence=None):
+                return []
+
+            async def check(profile, label, contract, item, timeout, run_id=0, artifacts=(), base=None):
+                return True, {"command": item["command"], "exit_code": 0, "timed_out": False,
+                              "stdout": "", "stderr": ""}
+
+            s.verifier.probe, s.verifier._check = probe, check
+
+            async def act(what):
+                if what == "hold_draft":
+                    s.proxy.gate, s.proxy.replies = asyncio.Event(), [(500, {"error": "x"})]
+                elif what == "fail_draft":
+                    s.proxy.gate.set()
+                    s.proxy.gate = None
+                elif what == "good_draft":
+                    assert "[n] 好看" in s.proxy.asked[-1]["messages"][0]["content"]
+                    assert "数一数样式表里的颜色" in s.proxy.asked[-1]["messages"][0]["content"]
+                    s.proxy.replies = [reply(redrafted)]
+                elif what == "bump":
+                    k.set_contract(task, {**redrafted, "goal": "别处改的"})
+                else:
+                    run = k.start_run(task)
+                    k.submit(run, {"summary": "s", "known_issues": [], "artifacts": []})
+
+            await s.browse("kinds", act, TASK=task)
+            t = k.task(task)
+            assert t["state"] == "done"
+            assert [i["kind"] for i in t["contract"]["acceptance"]] == ["program", "program", "model"]
+
+    asyncio.run(asyncio.wait_for(main(), 120))
+
+
 def test_preview_is_isolated(tmp_path):
     async def main():
         async with stack(tmp_path) as s:

@@ -158,6 +158,14 @@ async def set_contract(request: web.Request) -> web.Response:
     return _task(request, task_id)
 
 
+@routes.post(TASK + "/kinds")
+async def assign_kinds(request: web.Request) -> web.Response:
+    kernel, task_id = _target(request)
+    body = await _body(request, {"version", "items"})
+    kernel.assign(task_id, body["version"], body["items"])
+    return _task(request, task_id)
+
+
 @routes.put(TASK + "/input")
 async def set_input(request: web.Request) -> web.Response:
     """流式收下项目的 tar，检查后存起来。context 参数是起草时要给模型看的文件。"""

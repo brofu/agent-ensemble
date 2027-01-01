@@ -4,10 +4,13 @@ import posixpath
 from typing import Any
 
 LISTS = ("non_goals", "constraints", "assumptions")
-KINDS = ("program", "human")
+KINDS = ("program", "model", "human")
 MAX_CHECK_FILES = 100
 MAX_CHECK_BYTES = 1 << 20
 MAX_COMMAND = 32 * 1024
+MAX_RULES = 8000
+# 每类验收项在 id、kind、description 之外必须有的字段
+EXTRA = {"program": {"command"}, "model": {"rules"}, "human": set()}
 
 
 class InvalidContract(ValueError):
@@ -21,6 +24,11 @@ def draft(goal: str) -> dict[str, Any]:
 
 def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def judged(c: dict[str, Any]) -> list[dict[str, Any]]:
+    """要人判的验收项。model 项的模型评判还没接上，也由人看着规则判。"""
+    return [i for i in c.get("acceptance", []) if i["kind"] != "program"]
 
 
 def check_shape(c: Any) -> None:
@@ -44,8 +52,8 @@ def check_shape(c: Any) -> None:
             raise InvalidContract(f"第 {i} 个验收项必须是对象")
         kind = item.get("kind")
         if kind not in KINDS:
-            raise InvalidContract(f"第 {i} 个验收项的 kind 必须是 program 或 human")
-        required = {"id", "kind", "description"} | ({"command"} if kind == "program" else set())
+            raise InvalidContract(f"第 {i} 个验收项的 kind 必须是 program、model 或 human")
+        required = {"id", "kind", "description"} | EXTRA[kind]
         optional = {"regression"} if kind == "program" else set()
         if not isinstance(item.get("regression", False), bool):
             raise InvalidContract(f"第 {i} 个验收项的 regression 必须是 true 或 false")
@@ -54,6 +62,8 @@ def check_shape(c: Any) -> None:
         command = item.get("command", "")
         if "\0" in command or len(command.encode("utf-8", "replace")) > MAX_COMMAND:
             raise InvalidContract(f"第 {i} 个验收项的命令含空字符或超过 32 KiB，长脚本请放进 check_files")
+        if len(item.get("rules", "")) > MAX_RULES:
+            raise InvalidContract(f"第 {i} 个验收项的 rules 不能超过 {MAX_RULES} 字符")
         if item["id"] in seen:
             raise InvalidContract(f"验收项 id 重复：{item['id']}")
         seen.add(item["id"])

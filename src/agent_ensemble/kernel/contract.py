@@ -27,7 +27,7 @@ def _text(value: Any) -> bool:
 
 
 def judged(c: dict[str, Any]) -> list[dict[str, Any]]:
-    """要人判的验收项。model 项的模型评判还没接上，也由人看着规则判。"""
+    """要人判的验收项。model 项由模型先给意见（见 judge.py），仍由人拍板。"""
     return [i for i in c.get("acceptance", []) if i["kind"] != "program"]
 
 

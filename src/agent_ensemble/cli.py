@@ -189,12 +189,33 @@ def judging(t: dict[str, Any]) -> tuple[int, list[dict]] | None:
     return run_id, contracts.judged(t["contract"])
 
 
-def show_to_judge(items: list[dict]) -> None:
+VERDICT_NAMES = {"pass": "建议通过", "fail": "建议不通过", "unsure": "不确定"}
+
+
+def opinion_lines(judged: dict | None, failed: str, id: str) -> list[str]:
+    """模型对一项的意见。内容来自模型，过 clean()。"""
+    if not judged:
+        return [f"模型评判没有做成，请直接判定：{clean(failed)}" if failed else "模型意见：正在评判（可以不等，直接判定）"]
+    opinion = judged["opinions"][id]
+    rows = [f"模型意见（仅供参考，{clean(judged['model'])}）：{VERDICT_NAMES[opinion['verdict']]}"
+            + (f"（{opinion['note']}）" if opinion.get("note") else ""),
+            f"  理由：{indent(opinion['reason'])}"]
+    return rows + [f"  摘录 {clean(e['path'])}{'' if e['found'] else '（找不到）'}：{indent(e['quote'])}"
+                   for e in opinion["evidence"]]
+
+
+def show_to_judge(t: dict[str, Any], run_id: int, items: list[dict]) -> None:
+    events = {e["kind"]: e["data"] for e in t["events"] if e["run_id"] == run_id}
+    judged, failed = events.get("judged"), events.get("judge_failed", {}).get("error", "")
     for item in items:
         mark = "（按规则判）" if item["kind"] == "model" else ""
         print(f"    待你判定 [{clean(item['id'])}] {clean(item['description'])}{mark}")
         if mark:
             print("      规则：" + clean(item["rules"]).replace("\n", "\n        "))
+            for row in opinion_lines(judged, failed, item["id"]):
+                print(f"      {row}")
+    if judged and judged["notes"]:
+        print(f"    模型在规则之外的发现（仅供参考，不影响判定）：{indent(judged['notes'])}")
 
 
 def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
@@ -206,7 +227,7 @@ def contract_lines(c: dict[str, Any], files: bool = False) -> list[str]:
         if item["kind"] == "program":
             check = f"  $ {item['command']}"
         elif item["kind"] == "model":
-            check = f"  （按规则判，模型评判还没接上，由你判断）\n规则：{item['rules']}"
+            check = f"  （按规则判：模型先给意见，最后由你拍板）\n规则：{item['rules']}"
         else:
             check = "  （由你判断）"
         mark = "（回归）" if item.get("regression") else ""
@@ -258,7 +279,7 @@ def show(t: dict[str, Any]) -> None:
                       else f"    未完成的产物没能保存：{e['data']['error']}")
         show_acceptance(t, r["id"])
     if waiting := judging(t):
-        show_to_judge(waiting[1])
+        show_to_judge(t, *waiting)
         print(f"  判定：ens accept T{t['id']}，或 ens reject T{t['id']} \"意见\"")
     diff_hint(t)
     print("历史")
@@ -274,6 +295,13 @@ def show(t: dict[str, Any]) -> None:
             what = f"带入项目（{e['data']['files']} 个文件，sha256 {e['data']['sha256'][:12]}）"
         elif e["kind"] == "checked":
             what = f"Run {e['run_id']} 的程序项验收完，等人判定"
+        elif e["kind"] == "judging":
+            what = f"Run {e['run_id']} 开始模型评判"
+        elif e["kind"] == "judged":
+            what = f"模型对 Run {e['run_id']} 给出意见（仅供参考）：" + "，".join(
+                f"{clean(i)} {VERDICT_NAMES[o['verdict']]}" for i, o in e["data"]["opinions"].items())
+        elif e["kind"] == "judge_failed":
+            what = f"Run {e['run_id']} 没有评判成，请直接判定：{clean(e['data']['error'])[:300]}"
         elif e["kind"] == "reviewed":
             verdict = "通过" if all(e["data"]["results"].values()) else "不通过"
             what = f"人判定 Run {e['run_id']} {verdict}"
@@ -519,7 +547,7 @@ def accept(a: argparse.Namespace) -> None:
     print(line(t))
     show_delivery(run_id, t["runs"][-1]["delivery"])
     show_acceptance(t, run_id)
-    show_to_judge(items)
+    show_to_judge(t, run_id, items)
     if not a.yes:
         try:
             confirmed = input("把以上人工项全部判为通过？[y/N] ").strip().lower() == "y"

@@ -32,6 +32,9 @@ FIELDS = {"run_id": str, "contract": dict, "profile": str, "lead_model": str, "w
 # 订阅模式起草契约：只有 contract 工具，没有沙箱
 DRAFT_FIELDS = {"run_id": str, "draft": dict, "lead_model": str, "max_output_tokens": int,
                 "model": {"url", "key"}, "kernel": {"url", "token"}}
+# 评判 model 项：只能读产物和交意见，没有沙箱
+JUDGE_FIELDS = {"run_id": str, "judge": dict, "lead_model": str, "max_output_tokens": int,
+                "model": {"url", "key"}, "kernel": {"url", "token"}}
 # 前台：没有沙箱、历史和带入的项目，多一个固定的会话编号
 FRONT_FIELDS = {"run_id": str, "contract": dict, "profile": str, "lead_model": str, "worker_model": str,
                 "max_output_tokens": int, "model": {"url", "key"}, "kernel": {"url", "token"},
@@ -84,7 +87,8 @@ def load_packet(data: bytes) -> dict:
         raise ValueError("不是合法的 JSON") from None
     fields = FIELDS
     if isinstance(packet, dict):
-        fields = DRAFT_FIELDS if "draft" in packet else FRONT_FIELDS if packet.get("profile") == FRONT else FIELDS
+        fields = DRAFT_FIELDS if "draft" in packet else JUDGE_FIELDS if "judge" in packet \
+            else FRONT_FIELDS if packet.get("profile") == FRONT else FIELDS
     if not isinstance(packet, dict) or set(packet) != set(fields):
         raise ValueError(f"需要且只能有这些字段：{', '.join(fields)}")
     for name, kind in fields.items():
@@ -110,6 +114,10 @@ def load_packet(data: bytes) -> dict:
 
 
 class Run:
+    result_path = "/v1/run/draft"  # 一次性会话（起草、评判）交结果的接口
+    redo = "契约不合格。请改正后重新调用 contract 工具，提交完整的契约。"
+    refused = "模型拒绝起草"
+
     def __init__(self, packet: dict) -> None:
         self.packet = packet
         self.secrets = [packet[n][k] for n, k in (("model", "key"), ("model", "oauth"), ("kernel", "token"),
@@ -249,16 +257,19 @@ class Run:
     async def _drafted(self, kernel: Kernel, value) -> str:
         """交给内核校验。合格或没有机会了就结束；否则返回让模型改的话。"""
         try:
-            status, data = await kernel.call("POST", "/v1/run/draft", json={"input": value})
+            status, data = await kernel.call("POST", self.result_path, json=self.result_body(value))
         except (Unreachable, Unknown):
             raise End("fail", "crashed", "连不上内核") from None
         if status != 200:
-            raise End("fail", "crashed", f"内核拒绝起草结果：{status}")
+            raise End("fail", "crashed", f"内核拒绝交来的结果：{status}")
         if not data.get("retry"):
             self.turn = "submit"
             return ""
         self.turn = "retry"
         return data["retry"]
+
+    def result_body(self, value) -> dict:
+        return {"input": value}
 
     def draft_options(self, base: Path, kernel: Kernel, retries: int | None) -> ClaudeAgentOptions:
         p, spec = self.packet, self.packet["draft"]
@@ -284,7 +295,7 @@ class Run:
     async def draft(self, client: ClaudeSDKClient, kernel: Kernel) -> None:
         """模型调用 contract 工具交稿；只用文字回复也算一次不合格。次数由内核数。"""
         await client.connect()
-        message = self.packet["draft"]["input"]
+        message = (self.packet.get("draft") or self.packet["judge"])["input"]
         while True:
             self.turn = ""
             await client.query(message)
@@ -296,6 +307,7 @@ class Run:
                     raise End("fail", "output_limit", "回复超过输出上限")
                 if isinstance(m, AssistantMessage):
                     refused |= m.stop_reason == "refusal"
+                    self.served(m)
                     if m.error:
                         texts += [b.text for b in m.content if isinstance(b, TextBlock)]
                 elif isinstance(m, ResultMessage):
@@ -305,16 +317,19 @@ class Run:
             if result is None:
                 raise End("fail", "crashed", "模型会话意外结束")
             if refused or result.stop_reason == "refusal":
-                raise End("fail", "model_refused", "模型拒绝起草")
+                raise End("fail", "model_refused", self.refused)
             if result.is_error:
                 raise classify(result.api_error_status,
                                " ".join(dict.fromkeys([*texts, result.result or "", *(result.errors or [])])))
-            why = "契约不合格。请改正后重新调用 contract 工具，提交完整的契约。"
+            why = self.redo
             if self.turn != "retry":
                 why = await self._drafted(kernel, None)
                 if self.turn == "submit":
                     raise End("done")
             message = why
+
+    def served(self, message: AssistantMessage) -> None:
+        """起草不用记实际型号，评判要记。"""
 
     async def turn_result(self, client: ClaudeSDKClient, message: str) -> ResultMessage:
         """发一条消息，跑完一轮。提交、抄送失败、拒绝和模型错误都以 End 抛出。"""
@@ -412,7 +427,10 @@ def _kill(process) -> None:
 
 async def execute(packet: dict, directory: Path | None, retries: int | None) -> int:
     logging.disable(logging.CRITICAL)  # 库的日志可能带请求内容
-    if packet.get("profile") == FRONT and "draft" not in packet:
+    if "judge" in packet:
+        from .judge import Judge  # judge 依赖本模块
+        run = Judge(packet)
+    elif packet.get("profile") == FRONT and "draft" not in packet:
         from .front import Front  # front 依赖本模块
         run = Front(packet)
     else:
@@ -439,9 +457,11 @@ async def execute(packet: dict, directory: Path | None, retries: int | None) -> 
             http = {n: Http(session, packet[n]["url"], packet[n]["token"])
                     for n in ("kernel", "sandbox", "memory") if n in packet}
             kernel = Kernel(http["kernel"])
-            if "draft" in packet:
-                await _session(run, kernel, ClaudeSDKClient(run.draft_options(base, kernel, retries)),
-                               run.draft)
+            if "judge" in packet:
+                kernel.fail_path = "/v1/judge/fail"
+            if "draft" in packet or "judge" in packet:
+                options = run.judge_options if "judge" in packet else run.draft_options
+                await _session(run, kernel, ClaudeSDKClient(options(base, kernel, retries)), run.draft)
                 return await _finish(run, kernel, stop)
             await run.watch_budget(kernel)
             try:

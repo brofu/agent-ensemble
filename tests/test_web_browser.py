@@ -97,8 +97,8 @@ class Stack:
 
 
 @asynccontextmanager
-async def stack(tmp_path, front=()):
-    model = Model(front=list(front))
+async def stack(tmp_path, front=(), model=None):
+    model = model or Model(front=list(front))
     proxy = Drafting()
     harness = Processes(tmp_path / "harness")
     admin = {n: secrets.token_urlsafe(32) for n in ("sandbox", "memory")}
@@ -257,6 +257,75 @@ def test_choosing_who_judges(tmp_path, monkeypatch):
             assert [i["kind"] for i in t["contract"]["acceptance"]] == ["program", "program", "model"]
 
     asyncio.run(asyncio.wait_for(main(), 120))
+
+
+class Gated(Model):
+    """评判的回复等测试端放行。请求记到 key 的花费上：内核要等花费入账才记结论。"""
+
+    def __init__(self, **script):
+        super().__init__(**script)
+        self.gate, self.proxy = asyncio.Event(), None
+
+    async def messages(self, request):
+        await self.gate.wait()
+        self.proxy.keys[request.headers["x-api-key"]]["spend"] += 0.01
+        return await super().messages(request)
+
+
+def test_model_opinions_on_the_card(tmp_path, monkeypatch):
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(dispatching.Dispatcher, "_schedule", idle)  # Run 由测试自己开
+    contract = {"goal": "g", "acceptance": [
+        {"id": "t", "kind": "program", "description": "能运行", "command": "test -e site"},
+        {"id": "b", "kind": "model", "description": "有依据", "rules": "每条结论都有来源"},
+        {"id": "s", "kind": "model", "description": "简短", "rules": "不超过十行"},
+        {"id": "n", "kind": "human", "description": "好看"}]}
+    quoted = {"path": "site/index.html", "quote": "<body>加载中"}
+    forged = {"path": "site/index.html", "quote": "编造的 " + PAYLOAD}
+    model = Gated(judge=[
+        ("mcp__judge__read_artifact", {"path": "site/index.html"}),
+        ("mcp__judge__submit_judgement", {"notes": "顺便发现 " + PAYLOAD, "items": [
+            {"id": "b", "verdict": "pass", "reason": "有出处 " + PAYLOAD + "长" * 100, "evidence": [quoted]},
+            {"id": "s", "verdict": "fail", "reason": "太长 " + "x" * 300, "evidence": [forged]}]})])
+
+    async def main():
+        async with stack(tmp_path, model=model) as s:
+            k, model.proxy = s.kernel, s.proxy
+
+            async def probe(contract, env, base=None, runs=None):
+                return []
+
+            s.verifier.probe, s.verifier._verify = probe, passing(s, "")
+
+            def delivered():
+                task = k.create_project("写结论", 5_000_000)
+                k.approve(task, k.set_contract(task, contract))
+                run = k.start_run(task)
+                data = tar_of(FILES)
+                folder = tmp_path / "artifacts" / f"run-{run}"
+                folder.mkdir(parents=True)
+                (folder / "001.tar").write_bytes(data)
+                k.submit(run, {"summary": "做好了", "known_issues": [], "artifacts": [{
+                    "path": "/workspace/site", "file": "001.tar", "size": len(data), "dir": True,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "skipped": {"names": [], "total": 0, "truncated": False}}]})
+                return task
+
+            task = delivered()
+
+            async def act(what):
+                if what == "opine":
+                    model.gate.set()
+                else:
+                    model.steps["judge"] = ["只说话", "还是只说话"]
+                    assert delivered() == 2
+
+            await s.browse("judge", act, TASK=task)
+            assert k.task(task)["state"] == "done" and k.task(2)["state"] == "accepting"
+
+    asyncio.run(asyncio.wait_for(main(), 90))
 
 
 def test_preview_is_isolated(tmp_path):

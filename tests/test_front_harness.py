@@ -478,7 +478,7 @@ class Boxes(LocalProvider):
 
 
 class Processes:
-    """代替 Docker：前台的 harness 用子进程跑，别的任务只记下来。"""
+    """代替 Docker：前台和评判的 harness 用子进程跑，别的任务只记下来。"""
 
     def __init__(self, base):
         base.mkdir()
@@ -488,7 +488,7 @@ class Processes:
         id = f"ens-h-{secrets.token_hex(8)}"
         self.packets.append(json.loads(packet))
         proc = None
-        if self.packets[-1]["profile"] == "front":
+        if self.packets[-1].get("profile") == "front" or "judge" in self.packets[-1]:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "agent_ensemble.harness", "--max-retries", "1", stdin=asyncio.subprocess.PIPE,
                 env={**os.environ, "TMPDIR": str(self.base)})

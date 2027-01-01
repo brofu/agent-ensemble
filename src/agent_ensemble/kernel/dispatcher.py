@@ -170,6 +170,7 @@ class Dispatcher:
         self.stale: set[int] = set()  # 上次内核可能没来得及停用 key 的任务
         self.drafting: set[int] = set()  # 正在起草契约的任务
         self.drafts: dict[bytes, Any] = {}  # 起草用的 harness：凭证哈希 -> 收稿处
+        self.judging: dict[int, str] = {}  # 正在评判的任务 -> 评判容器的 run_id（见 judge.py）
         self.proposing: set[int] = set()  # 派生还没做完的子任务
         self.proposals: set[asyncio.Task] = set()
 
@@ -495,7 +496,9 @@ class Dispatcher:
         for item in items:
             name, id = str(item.get("run_id", "")), item["id"]
             draft = f"draft-{self.kernel.instance}-"  # 起草用的 harness，内核重启后也要清
+            judge = f"judge-{self.kernel.instance}-"
             orphan = name.startswith(prefix) and name not in ours or \
+                name.startswith(judge) and name not in self.judging.values() or \
                 name.startswith(draft) and name not in {draft + str(t) for t in self.drafting}
             if orphan and id not in self.sweeping:
                 task = self.sweeping[id] = asyncio.create_task(self._remove(kind, id))
@@ -633,6 +636,8 @@ class Dispatcher:
             return "等上一次执行的环境清理完"
         if task["id"] in self.drafting:
             return "等起草结束"
+        if task["id"] in self.judging:
+            return "等模型评判停下"
         if self._full(front):
             return limit
         if self._held(task):
@@ -647,7 +652,7 @@ class Dispatcher:
 
     async def _schedule(self) -> None:
         # 旧 Run 清理完（含停用 key）才开新的，迟到的停用误伤不到新 Run
-        cleaning = self.stale | self.drafting | {live.task_id for live in self.lives.values()}
+        cleaning = self.stale | self.drafting | set(self.judging) | {live.task_id for live in self.lives.values()}
         ready = [t for t in self.kernel.tasks() if t["state"] == State.READY]
         open_runs = {run["task_id"]: run["id"] for run in self.kernel.open_runs()}
         fresh = []

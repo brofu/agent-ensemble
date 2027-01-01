@@ -81,7 +81,12 @@ def script(body: dict) -> tuple[list, str]:
     """这个请求该回什么：(content, stop_reason)。"""
     names = {t.get("name") for t in body.get("tools") or []}
     call = None
-    if "contract" in names:  # 起草契约
+    if "mcp__judge__submit_judgement" in names:  # 评判 model 项：mock 不看产物，一律答不确定
+        data = json.loads(text(body["messages"][0]["content"]))
+        call = ("mcp__judge__submit_judgement", {"items": [
+            {"id": i["id"], "verdict": "unsure", "reason": "mock 示例（模型是假的）：没有看产物", "evidence": []}
+            for i in data["要评判的项"]]})
+    elif "contract" in names:  # 起草契约
         call = ("contract", CONTRACT)
     elif "mcp__kernel__submit" in names:  # 执行任务
         done = sum(b.get("type") == "tool_use"
@@ -93,6 +98,10 @@ def script(body: dict) -> tuple[list, str]:
     if not call:
         return [{"type": "text", "text": "mock：剧本里没有下一步了"}], "end_turn"
     return [{"type": "tool_use", "id": f"toolu_{secrets.token_hex(12)}", "name": call[0], "input": call[1]}], "tool_use"
+
+
+def text(content: Any) -> str:
+    return content if isinstance(content, str) else content[-1]["text"]
 
 
 def tokens(value: Any) -> int:

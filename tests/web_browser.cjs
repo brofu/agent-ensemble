@@ -419,7 +419,7 @@ async function kinds(browser) {
 
   await need("deliver");
   await card.getByText("待判定").waitFor();
-  assert((await card.innerText()).includes("模型评判还没接上，请按规则判"));
+  assert((await card.innerText()).includes("模型先给意见，最后由你拍板"));
   assert((await card.innerText()).includes("摘录出现在原文里 " + PAYLOAD));
   await card.getByRole("heading", { name: "按规则判" }).last().waitFor();
   await noSideScroll(page, "判定");
@@ -434,10 +434,61 @@ async function kinds(browser) {
   await inert(page);
 }
 
+/** 判定卡片上的模型意见：先是正在评判，晚到的意见不打断人正在做的判定；失败显示原因。 */
+async function judge(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/t/${TASK}`);
+  const card = page.locator("article.decide");
+  const item = (name) => card.getByRole("group", { name });
+  await item("有依据").getByText("正在评判").waitFor();
+  assert((await item("有依据").innerText()).includes("模型意见，仅供参考"));
+  assert.strictEqual(await card.locator("input:checked").count(), 0);
+  await item("好看").getByRole("radio", { name: "通过", exact: true }).check();
+  await card.getByLabel("意见（有不通过时必填").fill("写到一半");
+  await shots(page, "14-judging");
+  await need("opine");
+  await item("有依据").getByText("建议通过").waitFor();
+  // 不预先替人选，已经选的和写的还在
+  assert.strictEqual(await card.locator("input:checked").count(), 1);
+  assert.strictEqual(await card.getByLabel("意见（有不通过时必填").inputValue(), "写到一半");
+  const backed = await item("有依据").innerText();
+  assert(backed.includes("有出处 " + PAYLOAD) && backed.includes("型号：claude-opus-5-6"), backed);
+  assert((await item("简短").innerText()).includes("不确定（摘录在产物里找不到，或者太短）"));
+  assert((await card.innerText()).includes("顺便发现 " + PAYLOAD));
+  assert((await card.innerText()).includes("模型在规则之外的发现（仅供参考，不影响判定）"));
+  assert(!await item("简短").locator("pre").isVisible());  // 摘录点开看
+  await item("简短").getByText("原文摘录（1 条）").click();
+  await item("简短").getByText("（找不到）").waitFor();
+  assert((await item("简短").locator("pre").innerText()).includes(PAYLOAD));
+  await item("有依据").getByText("原文摘录（1 条）").click();
+  assert.strictEqual(await item("有依据").locator("pre").innerText(), "<body>加载中");
+  await page.waitForTimeout(3500);  // 刷新过后展开的还开着
+  assert(await item("简短").locator("pre").isVisible());
+  await inert(page);
+  await shots(page, "15-opinions");
+
+  for (const name of ["有依据", "简短"]) await item(name).getByRole("radio", { name: "通过", exact: true }).check();
+  await card.getByRole("button", { name: "提交判定" }).click();
+  await page.locator("h1 .badge", { hasText: "完成" }).waitFor();
+  const history = page.locator("article.card", { hasText: "第 1 次执行" });
+  await history.getByText("建议通过").waitFor();
+  await page.locator(".timeline li", { hasText: "模型给出意见（仅供参考）" }).waitFor();
+  await inert(page);
+
+  await need("second");
+  await page.goto(`${BASE}/#/t/2`);
+  await page.setViewportSize(PHONE);
+  await item("有依据").getByText("没有评判成，请直接判定").waitFor();
+  assert((await item("有依据").innerText()).includes("两次提交都不合格"));
+  assert.strictEqual(await card.locator("input:checked").count(), 0);
+  await noSideScroll(page, "评判失败");
+  await shots(page, "16-judge-failed");
+}
+
 (async () => {
   const browser = await chromium.launch();
   try {
-    await { flow, stale, preview, answers, dashboard, kinds }[SCENARIO](browser);
+    await { flow, stale, preview, answers, dashboard, kinds, judge }[SCENARIO](browser);
     assert.deepStrictEqual(errors, []);
   } finally {
     await browser.close();

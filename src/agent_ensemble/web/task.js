@@ -28,13 +28,14 @@ function bullets(title, items) {
 const KINDS = { program: "程序", model: "模型按规则", human: "你来判" };
 const GROUPS = { program: "程序检查", model: "模型按规则", human: "由你判断" };
 const JUDGED = { program: "程序检查", model: "按规则判", human: "由你判断" };
-const NO_MODEL = "模型评判还没接上，请按规则判";
+const MODEL_FIRST = "模型先给意见，最后由你拍板";
+const VERDICTS = { pass: "建议通过", fail: "建议不通过", unsure: "不确定" };
 
 const tag = (i) => (i.regression ? "（回归）" : "") + i.description;
 const command = (i) => el("details", {}, el("summary", {}, "命令"), el("pre", {}, i.command));
 const rulesText = (i) => el("p", { class: "pre muted" }, `规则：${i.rules}`);
 
-/** 要人判的项。模型评判还没接上，model 项也由人判。 */
+/** 要人判的项。model 项模型只给意见，仍由人判。 */
 const judged = (c) => c.acceptance.filter((i) => i.kind !== "program");
 
 /** 按三类分组，每类一个小标题；空的不显示。 */
@@ -90,7 +91,7 @@ function kindField(item, name, how) {
   const rulesLabel = el("label", {}, "判定规则（看什么、怎样算过）", rules);
   const methodLabel = el("label", {}, "怎么用程序检查", method);
   const slow = el("p", { class: "muted" }, "保存时会请模型按说明重新起草，需要等几分钟。");
-  const notYet = el("p", { class: "muted" }, "模型评判还没接上，暂时由你按规则判。");
+  const notYet = el("p", { class: "muted" }, `${MODEL_FIRST}。`);
   const vague = el("p", { class: "muted" }, "不再由程序检查，结果会变得不那么确定。");
   const chosen = () => choices.find((c) => c.firstChild.checked).firstChild.value;
   const sync = () => {
@@ -278,21 +279,52 @@ function acceptanceView(task, run) {
     comment ? el("p", { class: "pre" }, `你的意见：${comment}`) : null) : null;
 }
 
+// ---- 模型意见 ----
+
+/** 某次 Run 的评判记录：结论事件，还没有则 null。 */
+const judgement = (task, run) =>
+  task.events.find((e) => e.run_id === run.id && (e.kind === "judged" || e.kind === "judge_failed")) || null;
+
+/** 模型写的内容只经 textContent 进页面。 */
+function opinionView(found, id) {
+  const head = el("strong", {}, "模型意见，仅供参考");
+  if (!found) return el("div", { class: "opinion" }, head, el("p", { class: "muted" }, "正在评判……可以不等，直接判定。"));
+  if (found.kind === "judge_failed") {
+    return el("div", { class: "opinion" }, head,
+      el("p", { class: "muted" }, `没有评判成，请直接判定。原因：${localize(found.data.error)}`));
+  }
+  const o = found.data.opinions[id];
+  return el("div", { class: "opinion" }, head,
+    el("p", { class: `verdict ${o.verdict}` }, VERDICTS[o.verdict], o.note ? `（${o.note}）` : ""),
+    el("p", { class: "pre" }, o.reason),
+    o.evidence.length ? el("details", {}, el("summary", {}, `原文摘录（${o.evidence.length} 条）`),
+      o.evidence.map((e) => el("div", {}, el("p", { class: "muted" }, e.path, e.found ? "" : "（找不到）"),
+        el("pre", {}, e.quote)))) : el("p", { class: "muted" }, "没有给出摘录"),
+    el("p", { class: "muted" }, `型号：${found.data.model}`));
+}
+
+const notesView = (found) => found?.data.notes ? el("div", { class: "opinion" },
+  el("strong", {}, "模型在规则之外的发现（仅供参考，不影响判定）"), el("p", { class: "pre" }, found.data.notes)) : null;
+
 function reviewCard(task, run, refresh) {
   const comment = el("textarea", { rows: "2" });
+  const found = judgement(task, run);
+  const notes = el("div", {}, notesView(found));
   const choices = judged(task.contract).map((item, n) => {
     const name = `review-${task.id}-${run.id}-${n}`;
     const radio = (label) => el("label", { class: "choice" }, el("input", { type: "radio", name }), label);
     const pass = radio("通过"), fail = radio("不通过");
-    const rules = item.kind === "model"
-      ? [el("p", { class: "muted" }, NO_MODEL), rulesText(item)] : null;
-    return { item, pass, fail, node: el("fieldset", {}, el("legend", {}, item.description), rules, pass, fail) };
+    const slot = item.kind === "model" ? el("div", {}, opinionView(found, item.id)) : null;
+    const rules = slot ? [el("p", { class: "muted" }, MODEL_FIRST), rulesText(item), slot] : null;
+    return { item, slot, pass, fail,
+      node: el("fieldset", {}, el("legend", {}, item.description), rules, pass, fail) };
   });
-  return card(`待判定：${goalLine(task)}`, task,
+  const node = card(`待判定：${goalLine(task)}`, task,
     deliveryView(task, run),
     acceptanceView(task, run),
     el("h4", {}, "请逐项判定"),
     grouped(choices, (c) => c.item.kind, JUDGED, (found) => found.map((c) => c.node)),
+    notes,
     el("label", {}, "意见（有不通过时必填，会交给下一次执行）", comment),
     el("div", { class: "actions" },
       button("提交判定", async () => {
@@ -309,6 +341,16 @@ function reviewCard(task, run, refresh) {
         refresh();
       }, { kind: "primary" }),
       cancelButton(task, refresh)));
+  node.dataset.review = String(run.id);
+  node.dataset.judged = String(Boolean(found));
+  /** 意见晚到时只换意见那几块，已经点选和写下的不动。 */
+  node.judged = (now) => {
+    if (node.dataset.judged === String(Boolean(now))) return;
+    node.dataset.judged = String(Boolean(now));
+    for (const c of choices) c.slot?.replaceChildren(opinionView(now, c.item.id));
+    notes.replaceChildren(notesView(now) || "");
+  };
+  return node;
 }
 
 function answerCard(task, question, refresh) {
@@ -362,7 +404,15 @@ export function decision(task, questions, refresh, drafted, { detail = false } =
     } };
   }
   const run = checkedRun(task);
-  if (run) return { key, sig: ["review", run.id], build: () => reviewCard(task, run, refresh) };
+  if (run) {
+    const found = judgement(task, run);
+    return { key, sig: ["review", run.id, Boolean(found)], build: () => reviewCard(task, run, refresh),
+      stale: (node) => {
+        if (node.dataset.review !== String(run.id)) return false;
+        node.judged(found);
+        return true;
+      } };
+  }
   const question = task.questions.find((q) => q.answer === null);
   if (task.state === "waiting" && question && (detail || question.with === "human")) {
     return { key, sig: ["answer", question.id], build: () => answerCard(task, question, refresh) };
@@ -458,6 +508,11 @@ function eventText(e) {
   }
   if (e.kind === "input") return `带入项目（${d.files} 个文件）`;
   if (e.kind === "checked") return "程序项验收完，等人判定";
+  if (e.kind === "judging") return "开始模型评判";
+  if (e.kind === "judged") {
+    return `模型给出意见（仅供参考）：${Object.entries(d.opinions).map(([id, o]) => `${id} ${VERDICTS[o.verdict]}`).join("，")}`;
+  }
+  if (e.kind === "judge_failed") return `没有评判成，请直接判定：${localize(d.error)}`;
   if (e.kind === "reviewed") return `判定${Object.values(d.results).every(Boolean) ? "通过" : "不通过"}`;
   if (e.kind === "released") return `释放执行环境：${localize(d.detail || "")}`;
   if (e.kind === "partial") return d.error ? `未完成的产物没能保存：${localize(d.error)}` : "保存了未完成的产物";
@@ -480,6 +535,11 @@ function runView(task, run) {
     el("p", { class: "muted" }, `${time(run.started_at)} 开始${run.ended_at ? `，${time(run.ended_at)} 结束` : ""}`,
       ` · ${run.lead_model} / ${run.worker_model}`),
     acceptanceView(task, run),
+    // 判定之后仍能回看当时的模型意见
+    judgement(task, run) && run.id !== checkedRun(task)?.id ? [
+      task.contract.acceptance.filter((i) => judgement(task, run).data.opinions?.[i.id])
+        .map((i) => el("div", {}, el("p", {}, i.description), opinionView(judgement(task, run), i.id))),
+      notesView(judgement(task, run))] : null,
     // 等人判定的那次，产物已经在上面的卡片里
     run.delivery && run.id !== checkedRun(task)?.id ? deliveryView(task, run) : null);
 }
@@ -535,6 +595,7 @@ export function taskPage(root, id, signal) {
       ...task.runs.slice().reverse().map((run) => ({
         key: `run-${run.id}`,
         sig: [run.outcome, task.events.filter((e) => e.run_id === run.id && e.data.results).length,
+          Boolean(judgement(task, run)),
           checkedRun(task)?.id === run.id],
         build: () => runView(task, run),
       })),

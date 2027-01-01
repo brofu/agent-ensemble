@@ -61,6 +61,8 @@ class Http:
 
 
 class Kernel:
+    fail_path = "/v1/run/fail"  # 评判容器用自己的接口
+
     def __init__(self, http: Http) -> None:
         self.http = http
 
@@ -134,7 +136,7 @@ class Kernel:
     async def fail(self, reason: str, detail: str) -> bool:
         for delay in (*DELAYS, None):
             try:
-                status, _ = await self.call("POST", "/v1/run/fail", safe=True,
+                status, _ = await self.call("POST", self.fail_path, safe=True,
                                             json={"reason": reason, "detail": detail})
                 if status == 200:
                     return True

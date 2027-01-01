@@ -302,6 +302,9 @@ async def show_task(request: web.Request, dispatcher: Dispatcher, live: Live) ->
     return web.json_response({
         **_brief(task), "acceptance": task["contract"]["acceptance"], "delivery": run and run["delivery"],
         "files": files, "checks": checked and {"results": checked["results"], "items": checked["items"]},
+        "judgement": run and next(({k: e["data"][k] for k in ("opinions", "notes", "model")}
+                                   for e in reversed(task["events"])
+                                   if e["kind"] == "judged" and e["run_id"] == run["id"]), None),
         "question": questions[-1] if questions else None})
 
 
@@ -313,9 +316,14 @@ async def read_file(request: web.Request, dispatcher: Dispatcher, live: Live) ->
     path = request.query.get("path", "")
     if not (run := _delivered(task)):
         raise NotFound(f"任务 {task['id']} 还没有交付")
-    artifacts = run["delivery"].get("artifacts", [])
+    found = await read_text(dispatcher, run["id"], run["delivery"].get("artifacts", []), path)
+    return web.json_response({**found, "note": UNTRUSTED, "content": live.scrub(found["content"])})
+
+
+async def read_text(dispatcher: Dispatcher, run_id: int, artifacts: list[dict], path: str) -> dict:
+    """交付里一个文本文件的开头。前台和评判共用。"""
     # UTF-8 一个字符最多 4 字节
-    found = await asyncio.to_thread(dispatcher.artifacts.head, run["id"], artifacts, path, MAX_READ * 4 + 4)
+    found = await asyncio.to_thread(dispatcher.artifacts.head, run_id, artifacts, path, MAX_READ * 4 + 4)
     if found is None:
         raise NotFound("交付里没有这个文件")
     data, size = found
@@ -325,9 +333,8 @@ async def read_file(request: web.Request, dispatcher: Dispatcher, live: Live) ->
         text = None
     if text is None or "\0" in text:
         raise ValueError(f"这是二进制文件（{size} 字节），看不了")
-    return web.json_response({
-        "path": path, "size": size, "note": UNTRUSTED, "content": live.scrub(text[:MAX_READ]),
-        "truncated": len(text) > MAX_READ or len(data) < size})
+    return {"path": path, "size": size, "content": text[:MAX_READ],
+            "truncated": len(text) > MAX_READ or len(data) < size}
 
 
 @routes.post(PREFIX + r"tasks/{id:\d{1,15}}/answer")

@@ -13,10 +13,12 @@ from typing import Any
 from aiohttp import web
 
 from .. import project
-from . import dashboard, run_api, verify_api
+from . import dashboard, judge_api, run_api, verify_api
 from . import web as pages
 from .dispatcher import Dispatcher, ServiceError
 from .drafter import DraftFailed, Drafter
+from .judge import Judge
+from .judge_api import JUDGE
 from .kernel import Conflict, Kernel, NotFound
 from .profiles import FRONT
 from .states import IllegalTransition, State
@@ -37,8 +39,9 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
     @web.middleware
     async def guard(request: web.Request, handler: Any) -> web.StreamResponse:
         resource = request.match_info.route.resource
-        if dispatcher and resource and resource.canonical.startswith((run_api.PREFIX, verify_api.PREFIX)):
-            return await handler(request)  # 由 run_api、verify_api 自己核对 Run 凭证、验收凭证
+        own = (run_api.PREFIX, verify_api.PREFIX, judge_api.PREFIX)
+        if dispatcher and resource and resource.canonical.startswith(own):
+            return await handler(request)  # 由 run_api、verify_api、judge_api 自己核对 Run、验收、评判凭证
         if denied := pages.authenticate(request, expected):
             return denied
         try:
@@ -69,6 +72,8 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
         app[VERIFIER] = Verifier(dispatcher)
         app.add_routes(verify_api.routes)
         app[DRAFTER] = Drafter(dispatcher)
+        app[JUDGE] = Judge(dispatcher)
+        app.add_routes(judge_api.routes)
         app.cleanup_ctx.append(_dispatching)
     return app
 
@@ -77,7 +82,9 @@ async def _dispatching(app: web.Application):
     await app[run_api.DISPATCHER].start()
     await app[VERIFIER].start()
     await app[DRAFTER].start()
+    await app[JUDGE].start()
     yield
+    await app[JUDGE].stop()
     await app[DRAFTER].stop()
     await app[VERIFIER].stop()
     await app[run_api.DISPATCHER].stop()

@@ -24,6 +24,7 @@ NOTICES = {
     "drafted": "子任务 {} 的契约起草好了，等人批准",
     "draft_failed": "子任务 {} 的契约没有起草成",
     "review": "子任务 {} 的程序项通过了，等人判定",
+    "judged": "子任务 {} 的模型意见出来了（仅供参考），等人判定",
     "done": "子任务 {} 完成了",
     "failed": "子任务 {} 失败了",
     "cancelled": "子任务 {} 已取消",
@@ -826,6 +827,70 @@ class Kernel:
                 or not all(type(v) is bool for v in results.values()):
             raise ValueError(f"结果必须与契约的{label}一一对应，值为 true 或 false")
         return {"items": items, "kinds": {i["id"]: i["kind"] for i in expected}}
+
+    # ---- 模型评判：只记意见，这里的方法都不改任务状态 ----
+
+    def judge_pending(self) -> list[dict[str, Any]]:
+        """该评判的：待验收、程序项已过、有 model 项、还没有结论的 Run。"""
+        found = []
+        for t in self.accepting():
+            if not t["checked"] or self.judging(t["run_id"])["ended"]:
+                continue
+            contract = json.loads(self._task(self.store.db, t["task_id"])["contract"])
+            if any(i["kind"] == "model" for i in contract["acceptance"]):
+                found.append({"task_id": t["task_id"], "run_id": t["run_id"]})
+        return found
+
+    def judging(self, run_id: int) -> dict[str, Any]:
+        """这次 Run 评判过几次、第一次开始前任务已花多少（算花费和上限用）、有没有结论。"""
+        rows = self.store.db.execute(
+            "SELECT kind, data FROM events WHERE run_id = ? AND kind IN ('judging', 'judged', 'judge_failed')"
+            " ORDER BY id", (run_id,)).fetchall()
+        bases = [json.loads(r["data"]).get("base_micros") for r in rows if r["kind"] == "judging"]
+        return {"attempts": len(bases), "base_micros": next((b for b in bases if b is not None), None),
+                "ended": any(r["kind"] != "judging" for r in rows)}
+
+    def _judgeable(self, db: sqlite3.Connection, run_id: int) -> sqlite3.Row:
+        """只收当前这次待验收 Run 的，且还没有结论。迟到的、重复的都拒收。"""
+        run = db.execute("SELECT task_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if run is None:
+            raise NotFound(f"没有 Run {run_id}")
+        task = self._task(db, run["task_id"])
+        self._accepting(db, task, run_id)
+        if not self._checked(db, run_id):
+            raise Conflict("程序项还没有验收完")
+        if self.judging(run_id)["ended"]:
+            raise Conflict("这次 Run 已经有评判结论")
+        return task
+
+    def judge_open(self, run_id: int) -> bool:
+        try:
+            self._judgeable(self.store.db, run_id)
+        except (Conflict, NotFound):
+            return False
+        return True
+
+    def judge_started(self, run_id: int, data: dict[str, Any]) -> None:
+        with self.store.write() as db:
+            task = self._judgeable(db, run_id)
+            self._event(db, task["id"], Actor.SCHEDULER, "judging", data, run_id)
+
+    def record_judgement(self, run_id: int, opinions: dict[str, Any], notes: str, model: str,
+                         cost_micros: int | None) -> None:
+        with self.store.write() as db:
+            task = self._judgeable(db, run_id)
+            expected = {i["id"] for i in json.loads(task["contract"])["acceptance"] if i["kind"] == "model"}
+            if set(opinions) != expected:
+                raise ValueError("意见必须与契约的 model 项一一对应")
+            self._event(db, task["id"], Actor.MODEL, "judged", {
+                "opinions": opinions, "notes": notes, "model": model, "cost_micros": cost_micros}, run_id)
+            self._notify(db, task, "judged", {"verdicts": {i: o["verdict"] for i, o in opinions.items()}})
+
+    def judge_failed(self, run_id: int, error: str, model: str, cost_micros: int | None) -> None:
+        with self.store.write() as db:
+            task = self._judgeable(db, run_id)
+            self._event(db, task["id"], Actor.SCHEDULER, "judge_failed",
+                        {"error": error, "model": model, "cost_micros": cost_micros}, run_id)
 
     # ---- 查询 ----
 

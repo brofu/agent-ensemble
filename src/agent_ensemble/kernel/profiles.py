@@ -23,6 +23,7 @@ class Profile:
     purpose: str = ""  # 告诉前台什么任务选它
     resources: Resources = Resources(cpus=2, memory_mb=2048, disk_mb=2048, pids=512)
     max_output_tokens: int = 16000
+    judge: str = "strong"  # 评判 model 项的模型档位
 
 
 PACKAGES = ("pypi.org", "files.pythonhosted.org", "registry.npmjs.org")

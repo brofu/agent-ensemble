@@ -50,7 +50,7 @@ def state(k, task):
 
 def test_only_listed_transitions_and_actors_are_allowed():
     for a, b, actor in itertools.product(State, State, Actor):
-        if TRANSITIONS.get((a, b)) is actor:
+        if actor in TRANSITIONS.get((a, b), ()):
             check(a, b, actor)
         else:
             with pytest.raises(IllegalTransition):
@@ -58,8 +58,9 @@ def test_only_listed_transitions_and_actors_are_allowed():
 
 
 def test_only_verifier_can_finish_and_finished_is_final():
-    assert [k for k in TRANSITIONS if k[1] is State.DONE] == [(State.ACCEPTING, State.DONE)]
-    assert TRANSITIONS[State.ACCEPTING, State.DONE] is Actor.VERIFIER
+    assert {k for k in TRANSITIONS if k[1] is State.DONE} == {(State.ACCEPTING, State.DONE), (State.WAITING, State.DONE)}
+    assert TRANSITIONS[State.ACCEPTING, State.DONE] == {Actor.VERIFIER}
+    assert TRANSITIONS[State.WAITING, State.DONE] == {Actor.HUMAN}  # 只用于前台，见 test_front
     assert not [k for k in TRANSITIONS if k[0] in (State.DONE, State.CANCELLED)]
 
 
@@ -292,7 +293,7 @@ def models(k, task):
 
 
 def test_tiers_default_to_the_profile_and_can_be_chosen(k):
-    for profile in PROFILES:
+    for profile in (p for p in PROFILES if p != "front"):
         assert tiers(k, k.create_project("x", 1, profile)) == ("strong", "standard")
     task = k.create_project("x", 1, lead_tier="light", worker_tier="strong")
     assert tiers(k, task) == ("light", "strong")
@@ -327,7 +328,7 @@ def test_reopen_can_change_tiers_without_rewriting_old_runs(k, ready):
     assert models(k, ready) == [old, (TIERS["strong"], TIERS["light"])]
 
 
-@pytest.mark.parametrize("version", [0, 1, 2, 3, 6])
+@pytest.mark.parametrize("version", [0, 1, 2, 3, 7])
 def test_database_of_another_version_is_refused_untouched(tmp_path, version):
     path = tmp_path / "old.db"
     db = sqlite3.connect(path)
@@ -345,5 +346,5 @@ def test_empty_database_file_is_initialised(tmp_path):
     path = tmp_path / "empty.db"
     path.touch()
     kernel = Kernel(path)
-    assert kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 6
     kernel.store.close()

@@ -212,19 +212,22 @@ class Gateway:
         hashed = hashlib.sha256(body["key"].encode()).hexdigest()
         if self.store.key(hashed):
             return web.json_response({"error": "key 已存在"}, status=400)
-        self.store.db.execute("INSERT INTO keys(hash, budget, models, expires, blocked) VALUES (?, 0, '[]', 0, 1)",
+        self.store.db.execute("INSERT INTO keys(hash, budget, models, expires, blocked) VALUES (?, 0, '[]', 0, 0)",
                               (hashed,))
         return await self.update(request)
 
     async def update(self, request: web.Request) -> web.Response:
         body = await request.json()
         hashed = hashlib.sha256(body["key"].encode()).hexdigest()
-        if not self.store.key(hashed):
+        if not (row := self.store.key(hashed)):
             return web.json_response({"error": "没有这个 key"}, status=404)
+        # 和 LiteLLM 一样，只改请求里给了的项（内核可能只改上限）
         self.store.db.execute(
             "UPDATE keys SET budget = ?, models = ?, expires = ?, blocked = ? WHERE hash = ?",
-            (round(body["max_budget"] * 1e9), json.dumps(body["models"]),
-             time.time() + int(body["duration"].removesuffix("s")), bool(body.get("blocked")), hashed))
+            (round(body["max_budget"] * 1e9) if "max_budget" in body else row["budget"],
+             json.dumps(body["models"]) if "models" in body else row["models"],
+             time.time() + int(body["duration"].removesuffix("s")) if "duration" in body else row["expires"],
+             bool(body["blocked"]) if "blocked" in body else row["blocked"], hashed))
         return web.json_response({})
 
     async def block(self, request: web.Request) -> web.Response:

@@ -35,5 +35,7 @@ PROFILES = {
     for name, egress, tools, image in (
         ("coding", PACKAGES, CODING, "ens-coding:dev"),
         ("web", PACKAGES, WEB, "ens-web:dev"),
-        ("research", (), CODING, "ens-coding:dev"))
+        ("research", (), CODING, "ens-coding:dev"),
+        ("front", (), "没有沙箱，只和人对话、派生子任务", ""))  # image 为空表示没有沙箱
 }
+FRONT = "front"  # 只用于 create_chat 建的根任务，不能手选

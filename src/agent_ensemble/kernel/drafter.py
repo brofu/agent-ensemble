@@ -168,9 +168,59 @@ class Inbox:
 class Drafter:
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.d, self.kernel = dispatcher, dispatcher.kernel
+        self.loop_task: asyncio.Task | None = None
+        self.jobs: dict[int, asyncio.Task] = {}  # 正在自动起草的子任务
 
-    async def draft(self, task_id: int, version: int, feedback: str) -> list[str]:
-        """起草并保存新一版契约，返回模型提出的问题。"""
+    # ---- 自动起草前台派生的子任务 ----
+
+    async def start(self) -> None:
+        self.loop_task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        tasks = [self.loop_task, *self.jobs.values()] if self.loop_task else []
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                self._poll()
+            except Exception:
+                log.exception("自动起草出错")
+            await asyncio.sleep(self.d.config.interval)
+
+    def _poll(self) -> None:
+        for item in self.kernel.undrafted():
+            task_id = item["task_id"]
+            if task_id in self.jobs or task_id in self.d.drafting | self.d.stale | self.d.proposing:
+                continue
+            job = self.jobs[task_id] = asyncio.create_task(self._auto(**item))
+            job.add_done_callback(lambda _, id=task_id: self.jobs.pop(id, None))
+
+    async def _auto(self, task_id: int, version: int, request: int, feedback: str) -> None:
+        try:
+            await self.draft(task_id, version, feedback, notify=True)
+            return
+        except DraftFailed as e:
+            why = str(e)
+        except Conflict as e:
+            task = self.kernel.task(task_id)
+            if (task["state"], task["contract_version"]) != (State.PROPOSED, version) \
+                    or task_id in self.d.drafting | self.d.stale:
+                return  # 被人抢先了或要等一等，下一轮再看
+            why = str(e)
+        except Exception as e:
+            log.warning("任务 %s 自动起草出错：%s", task_id, type(e).__name__)
+            why = f"起草出错（{type(e).__name__}）"
+        self.kernel.draft_failed(task_id, version, request, why)
+        self.d.wake.set()
+
+    # ---- 起草 ----
+
+    async def draft(self, task_id: int, version: int, feedback: str, notify: bool = False) -> list[str]:
+        """起草并保存新一版契约，返回模型提出的问题。notify 时保存的同时通知上级。"""
         if not isinstance(feedback, str):
             raise ValueError("意见必须是文字")
         task = self.kernel.task(task_id)
@@ -183,6 +233,7 @@ class Drafter:
         if task_id in self.d.stale:  # 迟到的停用会误伤这一次
             raise Conflict("上次起草的模型 key 还没停用成功（LLM Proxy 有故障？），请稍后再试")
         model = TIERS[task["lead_tier"]]
+        request = self.kernel.draft_request(task_id)  # 起草期间的新请求留给下一次
         self.d.drafting.add(task_id)  # 调度器在此期间不开这个任务的 Run，免得两边抢着启停 key
         try:
             await self.d.proxy.check_models([model])
@@ -192,7 +243,8 @@ class Drafter:
                 contract, questions = await ask(task, model, feedback)
             finally:
                 await self._disable(task)
-            self.kernel.set_contract(task_id, contract, drafted_from=version, model=model)
+            self.kernel.set_contract(task_id, contract, drafted_from=version, model=model, request=request,
+                                     questions=questions if notify else None)
             return questions
         except ServiceError as e:
             raise DraftFailed(f"没有起草：{e}。任务没有变化，请稍后重试") from None

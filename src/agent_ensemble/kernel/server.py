@@ -15,6 +15,7 @@ from . import run_api
 from .dispatcher import Dispatcher, ServiceError
 from .drafter import DraftFailed, Drafter
 from .kernel import Conflict, Kernel, NotFound
+from .profiles import FRONT
 from .states import IllegalTransition, State
 from .verifier import Verifier
 
@@ -66,13 +67,16 @@ def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None) -
 async def _dispatching(app: web.Application):
     await app[run_api.DISPATCHER].start()
     await app[VERIFIER].start()
+    await app[DRAFTER].start()
     yield
+    await app[DRAFTER].stop()
     await app[VERIFIER].stop()
     await app[run_api.DISPATCHER].stop()
 
 
 routes = web.RouteTableDef()
 TASK = r"/v1/tasks/{id:\d{1,15}}"
+PROJECT = r"/v1/projects/{id:\d{1,15}}"
 
 
 async def _body(request: web.Request, required: set[str], optional: set[str] = frozenset()) -> dict:
@@ -85,8 +89,15 @@ async def _body(request: web.Request, required: set[str], optional: set[str] = f
     return body
 
 
+def _tenant(request: web.Request) -> str:
+    """由凭证决定，不看请求内容。现在只有一个本地凭证，以后接登录只改这里。"""
+    return "local"
+
+
 def _target(request: web.Request) -> tuple[Kernel, int]:
-    return request.app[KERNEL], int(request.match_info["id"])
+    kernel, task_id = request.app[KERNEL], int(request.match_info["id"])
+    kernel.owned(_tenant(request), task_id)
+    return kernel, task_id
 
 
 def _view(request: web.Request, task: dict) -> dict:
@@ -118,7 +129,7 @@ async def usage(request: web.Request) -> web.Response:
 
 @routes.get("/v1/tasks")
 async def list_tasks(request: web.Request) -> web.Response:
-    return web.json_response([_view(request, t) for t in request.app[KERNEL].tasks()])
+    return web.json_response([_view(request, t) for t in request.app[KERNEL].tasks(_tenant(request))])
 
 
 @routes.post("/v1/tasks")
@@ -126,7 +137,7 @@ async def create(request: web.Request) -> web.Response:
     kernel = request.app[KERNEL]
     body = await _body(request, {"goal", "budget_micros"},
                        {"profile", "max_attempts", "timeout_s", "lead_tier", "worker_tier"})
-    return _task(request, kernel.create_project(**body))
+    return _task(request, kernel.create_project(**body, tenant=_tenant(request)))
 
 
 @routes.get(TASK)
@@ -234,6 +245,88 @@ async def review(request: web.Request) -> web.Response:
     body = await _body(request, {"run_id", "results"}, {"comment"})
     kernel.review(task_id, **body)
     return _task(request, task_id)
+
+
+# ---- 和前台对话的 project，编号就是根任务编号 ----
+
+
+def _chat(request: web.Request) -> tuple[Kernel, int]:
+    kernel, task_id = _target(request)
+    task = kernel.task(task_id)
+    if task["profile"] != FRONT:
+        raise NotFound(f"没有 project {task_id}")
+    return kernel, task_id
+
+
+def _project(request: web.Request, task_id: int) -> web.Response:
+    kernel = request.app[KERNEL]
+    root = kernel.task(task_id)
+    children = [t for t in kernel.tasks(_tenant(request)) if t["parent_id"] == task_id]
+    return web.json_response({
+        "root": _view(request, root), "tasks": [_summary(_view(request, t)) for t in children],
+        "committed_micros": kernel.committed(task_id), "cap_micros": kernel.cap(task_id),
+        "front_spent_micros": root["spent_micros"],
+        "total_spent_micros": root["spent_micros"] + sum(t["spent_micros"] for t in children)})
+
+
+def _summary(task: dict) -> dict:
+    keys = ("id", "profile", "state", "reason", "budget_micros", "spent_micros", "waiting_for")
+    return {**{k: task[k] for k in keys}, "goal": task["contract"]["goal"]}
+
+
+@routes.get("/v1/projects")
+async def list_projects(request: web.Request) -> web.Response:
+    tasks = request.app[KERNEL].tasks(_tenant(request))
+    return web.json_response([_view(request, t) for t in tasks
+                              if t["profile"] == FRONT and t["parent_id"] is None])
+
+
+@routes.post("/v1/projects")
+async def create_chat(request: web.Request) -> web.Response:
+    body = await _body(request, {"name", "budget_micros"}, {"lead_tier", "worker_tier"})
+    return _project(request, request.app[KERNEL].create_chat(**body, tenant=_tenant(request)))
+
+
+@routes.get(PROJECT)
+async def show_project(request: web.Request) -> web.Response:
+    return _project(request, _chat(request)[1])
+
+
+@routes.get(PROJECT + "/messages")
+async def get_messages(request: web.Request) -> web.Response:
+    """长轮询：有编号大于 after 的消息就返回。"""
+    kernel, task_id = _chat(request)
+    after = int(request.query.get("after", "0"))
+    wait = float(request.query.get("wait", "0"))
+    if not 0 <= after < 2**53 or not 0 <= wait <= run_api.MAX_WAIT:
+        raise ValueError(f"after 须为非负整数，wait 须在 0 到 {run_api.MAX_WAIT} 之间")
+    dispatcher = request.app.get(run_api.DISPATCHER)
+    deadline = asyncio.get_running_loop().time() + wait
+    while not (found := kernel.messages(task_id, after)):
+        if asyncio.get_running_loop().time() >= deadline or dispatcher and dispatcher.stopping.is_set():
+            break
+        await asyncio.sleep(0.1)
+    return web.json_response({"messages": found})
+
+
+@routes.post(PROJECT + "/messages")
+async def post_message(request: web.Request) -> web.Response:
+    kernel, task_id = _chat(request)
+    return web.json_response({"id": kernel.message(task_id, (await _body(request, {"text"}))["text"])})
+
+
+@routes.post(PROJECT + "/budget")
+async def raise_budget(request: web.Request) -> web.Response:
+    kernel, task_id = _chat(request)
+    kernel.raise_budget(task_id, (await _body(request, {"budget_micros"}))["budget_micros"])
+    return _project(request, task_id)
+
+
+@routes.post(PROJECT + "/close")
+async def close_project(request: web.Request) -> web.Response:
+    kernel, task_id = _chat(request)
+    kernel.close(task_id)
+    return _project(request, task_id)
 
 
 async def _probe(request: web.Request, contract: dict, profile: str, base: bytes | None) -> None:

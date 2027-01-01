@@ -39,7 +39,7 @@ RETRYABLE = frozenset(
 
 S, A = State, Actor
 
-TRANSITIONS: dict[tuple[State, State], Actor] = {
+_ONE: dict[tuple[State, State], Actor] = {
     (S.PROPOSED, S.READY): A.HUMAN,
     (S.READY, S.RUNNING): A.SCHEDULER,
     (S.RUNNING, S.ACCEPTING): A.RUN,
@@ -57,6 +57,19 @@ TRANSITIONS: dict[tuple[State, State], Actor] = {
     },
 }
 
+# 只给前台用的转移，适用哪些任务由内核限定：唤醒前台、人结束 project、撤销刚派生的子任务
+FRONT_ONLY = frozenset({
+    (S.WAITING, S.READY, A.SCHEDULER),
+    (S.WAITING, S.DONE, A.HUMAN),
+    (S.PROPOSED, S.CANCELLED, A.SCHEDULER),
+})
+
+# 一个转移可以有多个触发者
+TRANSITIONS: dict[tuple[State, State], frozenset[Actor]] = {
+    pair: frozenset({actor}) for pair, actor in _ONE.items()}
+for _current, _target, _actor in FRONT_ONLY:
+    TRANSITIONS[_current, _target] = TRANSITIONS.get((_current, _target), frozenset()) | {_actor}
+
 
 class IllegalTransition(Exception):
     pass
@@ -66,5 +79,6 @@ def check(current: State, target: State, actor: Actor) -> None:
     allowed = TRANSITIONS.get((current, target))
     if allowed is None:
         raise IllegalTransition(f"不允许从 {current} 变为 {target}")
-    if allowed is not actor:
-        raise IllegalTransition(f"{current} -> {target} 只能由 {allowed} 触发，不能由 {actor} 触发")
+    if actor not in allowed:
+        raise IllegalTransition(
+            f"{current} -> {target} 只能由 {'、'.join(sorted(allowed))} 触发，不能由 {actor} 触发")

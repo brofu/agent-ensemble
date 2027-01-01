@@ -66,6 +66,11 @@ class Proxy:
         await self._call("POST", "/key/generate", body=settings, ok=(200, 400, 409))
         await self._call("POST", "/key/update", body={**settings, "blocked": False})
 
+    async def set_budget(self, task_id: int, micros: int) -> None:
+        """只改上限。型号、寿命和停用状态不动。"""
+        await self._call("POST", "/key/update",
+                         body={"key": self.key(task_id), "max_budget": micros / 1_000_000})
+
     async def disable(self, task: dict[str, Any]) -> None:
         """停用但不删除，花费记录还在。"""
         await self._call("POST", "/key/block", body={"key": self.key(task["id"])}, ok=(200, 404))

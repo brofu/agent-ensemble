@@ -23,7 +23,7 @@ from typing import Any
 import aiohttp
 
 from .kernel import Conflict, Kernel
-from .profiles import PROFILES, TIERS
+from .profiles import FRONT, PROFILES, TIERS
 from .proxy import Proxy, ServiceError
 from .states import Reason, State
 
@@ -45,7 +45,9 @@ class Config:
     harness_sandbox_url: str = "http://127.0.0.1:8701"
     harness_memory_url: str = "http://127.0.0.1:8702"
     harness_model_url: str = "http://127.0.0.1:4000"
-    max_runs: int = 4
+    max_runs: int = 4  # 同时干活的 Run，不含前台
+    max_fronts: int = 4  # 同时在回话的前台
+    front_idle: float = 300  # 前台空闲这么久就释放容器
     subscription: bool = False  # 订阅模式：代理是我们的网关，起草要经 harness
     interval: float = 2  # 轮询间隔（秒），下同
     retry_base: float = 5
@@ -72,6 +74,7 @@ class Config:
             if url := env.get(f"ENS_HARNESS_{name.upper()}_URL"):
                 setattr(c, f"harness_{name}_url", url)
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
+        c.max_fronts = int(env.get("ENS_MAX_FRONTS", c.max_fronts))
         c.subscription = env.get("ENS_SUBSCRIPTION") == "1"
         return c
 
@@ -95,6 +98,10 @@ class Live:
     doomed: str = ""  # 启动失败的原因，记下来直到 Run 结束
     start: asyncio.Task | None = None
     cleanup: asyncio.Task | None = None
+    # 以下只用于前台
+    cap: int | None = None  # key 上当前可能是的上限
+    keyed: bool = False  # key 已启用，可以只改上限
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # 派生和改上限串行
 
     def scrub(self, text: str) -> str:
         for secret in (self.kernel_token, self.sandbox_token, self.session_token, self.model_key):
@@ -152,6 +159,8 @@ class Dispatcher:
         self.stale: set[int] = set()  # 上次内核可能没来得及停用 key 的任务
         self.drafting: set[int] = set()  # 正在起草契约的任务
         self.drafts: dict[bytes, Any] = {}  # 起草用的 harness：凭证哈希 -> 收稿处
+        self.proposing: set[int] = set()  # 派生还没做完的子任务
+        self.proposals: set[asyncio.Task] = set()
 
     # ---- 启停 ----
 
@@ -172,6 +181,12 @@ class Dispatcher:
         if self.loop_task:
             self.loop_task.cancel()
             await asyncio.wait({self.loop_task})
+        if self.proposals:  # 做到一半的派生要么完成要么撤销
+            _, unfinished = await asyncio.wait(self.proposals, timeout=self.config.stop_timeout)
+            for task in unfinished:
+                task.cancel()
+            if unfinished:
+                await asyncio.wait(unfinished)
         for live in list(self.lives.values()):
             live.cleanup = live.cleanup or asyncio.create_task(self._cleanup(live))
         if tasks := [live.cleanup for live in self.lives.values()] + list(self.sweeping.values()):
@@ -206,7 +221,7 @@ class Dispatcher:
             except Exception:
                 log.exception("检查 Run %s 出错", live.run_id)
         self._meter()
-        for step in (self._disable_stale, self._observe, self._schedule):
+        for step in (self._disable_stale, self._observe, self._sync_caps, self._schedule):
             try:
                 await step()
             except ServiceError as e:
@@ -310,6 +325,8 @@ class Dispatcher:
         if not run["ended_at"]:
             if live.doomed and not live.submitting:
                 self._abort(live, Reason.CRASHED, live.doomed)
+            elif run["task_profile"] == FRONT:
+                self._check_front(live, run["task_state"])
             elif run["task_state"] == State.RUNNING:
                 limit = self.kernel.task(live.task_id)["timeout_s"]
                 if self._executed(live) > limit:
@@ -323,6 +340,103 @@ class Dispatcher:
             run = self.kernel.run(live.run_id)
         if run["ended_at"] and (not live.cleanup or live.cleanup.done()):
             live.cleanup = asyncio.create_task(self._cleanup(live))
+
+    def _check_front(self, live: Live, state: str) -> None:
+        """前台只算本轮的时长；空闲久了或凭证快到期就释放。"""
+        task = self.kernel.task(live.task_id)
+
+        def entered(target: State) -> float:
+            at = [e["at"] for e in task["events"] if e["run_id"] == live.run_id and e["to_state"] == target]
+            return _since(at[-1]) if at else 0
+
+        if state == State.RUNNING:
+            if entered(State.RUNNING) > task["timeout_s"]:
+                self._abort(live, Reason.TIMEOUT, f"执行超过 {task['timeout_s']} 秒")
+            return
+        expiring = live.expires_at and live.expires_at - time.time() < task["timeout_s"] + self.config.margin / 2
+        if expiring or (state == State.WAITING and entered(State.WAITING) > self.config.front_idle):
+            self._abort(live, Reason.TIMEOUT, "前台空闲或凭证快到期，释放容器")
+
+    # ---- 前台的额度上限和派生 ----
+
+    async def _set_cap(self, live: Live) -> None:
+        """把 key 的上限改成现在该有的值。调用方持有 live.lock。"""
+        cap = self.kernel.cap(live.task_id)
+        if not live.keyed:
+            return
+        if cap:
+            await self.proxy.set_budget(live.task_id, cap)
+        else:  # 不能指望代理把 0 当成“不许花”（LiteLLM 有的检查把 0 当不限），直接停用
+            await self.proxy.disable({"id": live.task_id})
+        live.cap = cap
+
+    async def _sync_caps(self) -> None:
+        for live in list(self.lives.values()):
+            if not live.keyed or live.lock.locked() or self.kernel.run(live.run_id)["ended_at"]:
+                continue
+            async with live.lock:
+                cap = self.kernel.cap(live.task_id)
+                if not cap:  # 清理时会停用 key
+                    self._abort(live, Reason.BUDGET_EXHAUSTED, "project 预算已经全部分给子任务或花完")
+                elif cap != live.cap:
+                    try:
+                        await self._set_cap(live)
+                    except ServiceError as e:
+                        log.warning("Run %s 更新额度上限失败，稍后重试：%s", live.run_id, e)
+
+    async def propose(self, live: Live, **fields: Any) -> int:
+        """派生子任务：先记下，调低前台上限并确认没超，才算数。请求断开也会做完或撤销。"""
+        task = asyncio.create_task(self._propose(live, fields))
+        self.proposals.add(task)
+        task.add_done_callback(self.proposals.discard)
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # 没人等时免得报警
+        return await asyncio.shield(task)
+
+    async def _propose(self, live: Live, fields: dict[str, Any]) -> int:
+        async with live.lock:
+            child = self.kernel.propose(live.run_id, **fields)
+            self.proposing.add(child)  # 确认之前不起草
+            try:
+                cap = self.kernel.cap(live.task_id)
+                if not cap:
+                    raise ValueError("project 预算不够：派生后前台没有额度了")
+                await self._set_cap(live)
+                spent = await self.proxy.spent({"id": live.task_id}) or 0
+                self.kernel.record_spent(live.task_id, spent)
+                if spent > cap:
+                    raise ValueError(f"project 预算不够：前台已花 {spent / 1_000_000:.6f} 美元，"
+                                     "请给子任务更少的预算")
+                return child
+            except BaseException:
+                try:
+                    self.kernel.withdraw(live.run_id, child)
+                except Conflict as e:
+                    log.warning("撤销子任务 %s 失败：%s", child, e)
+                try:
+                    await self._set_cap(live)
+                except ServiceError as e:
+                    log.warning("Run %s 恢复额度上限失败，稍后重试：%s", live.run_id, e)
+                raise
+            finally:
+                self.proposing.discard(child)
+
+    def _held(self, task: dict[str, Any]) -> bool:
+        """子任务要等前台的上限降下来才能开始。"""
+        parent = task["parent_id"]
+        if parent is None:
+            return False
+        if parent in self.stale or task["id"] in self.proposing:
+            return True
+        return any(live.task_id == parent and live.cap is not None and live.cap > self.kernel.cap(parent)
+                   for live in self.lives.values())
+
+    def _full(self, front: bool) -> bool:
+        """名额分开算：干活的 Run 含等答复的；前台只算正在回话的。"""
+        runs = self.kernel.open_runs()
+        if front:
+            return sum(r["task_profile"] == FRONT and r["task_state"] == State.RUNNING
+                       for r in runs) >= self.config.max_fronts
+        return sum(r["task_profile"] != FRONT for r in runs) >= self.config.max_runs
 
     def _executed(self, live: Live) -> float:
         """按事件算出的执行时长，等待答复不计。"""
@@ -403,7 +517,9 @@ class Dispatcher:
                 await self.call("sandbox", "DELETE", grant)
 
         async def key() -> None:
+            live.keyed = False
             await self.proxy.disable({"id": live.task_id})
+            live.cap = None
 
         async def sandbox() -> None:
             await remove("sandboxes", live.sandbox_id)
@@ -481,15 +597,21 @@ class Dispatcher:
 
     def waiting_for(self, task: dict[str, Any]) -> str:
         """给人看：这个任务现在在等什么。"""
-        state = task["state"]
+        state, front = task["state"], task["profile"] == FRONT
+        if front and (state == State.WAITING
+                      or state == State.READY and not self.kernel.pending(task["id"])):
+            return "等你发消息"
         if state == State.WAITING:
             return "等你答复提问"
         if state == State.ACCEPTING:
             return "等待验收"
         if state != State.READY:
             return ""
-        runs = self.kernel.open_runs()
-        if any(run["task_id"] == task["id"] for run in runs):
+        limit = (f"等空闲名额（同时最多 {self.config.max_fronts} 个前台）" if front
+                 else f"等空闲名额（同时最多 {self.config.max_runs} 个 Run）")
+        if any(run["task_id"] == task["id"] for run in self.kernel.open_runs()):
+            if front:
+                return limit if self._full(front) else "等待恢复"
             return "已答复，等待恢复"
         if remaining := self.backoff(task):
             return f"上次失败，约 {remaining:.0f} 秒后重试"
@@ -497,8 +619,10 @@ class Dispatcher:
             return "等上一次执行的环境清理完"
         if task["id"] in self.drafting:
             return "等起草结束"
-        if len(runs) >= self.config.max_runs:
-            return f"等空闲名额（同时最多 {self.config.max_runs} 个 Run）"
+        if self._full(front):
+            return limit
+        if self._held(task):
+            return "等前台的额度上限更新"
         return f"调度器无法启动：{self.blocked}" if self.blocked else "等待调度"
 
     async def _available(self, tasks: list[dict[str, Any]]) -> None:
@@ -515,10 +639,17 @@ class Dispatcher:
         fresh = []
         for task in ready:
             try:
+                front = task["profile"] == FRONT
+                if front and not self.kernel.pending(task["id"]):
+                    continue
                 if (run_id := open_runs.get(task["id"])) is None:
-                    if task["id"] not in cleaning and not self.backoff(task):
+                    if task["id"] not in cleaning and not self.backoff(task) and not self._held(task):
                         fresh.append(task)
                 elif run_id in self.lives:
+                    live = self.lives[run_id]
+                    if front and (self._full(front)
+                                  or live.cap is not None and live.cap > self.kernel.cap(task["id"])):
+                        continue
                     self.kernel.start_run(task["id"])  # 已答复、Run 还在，直接恢复
                 else:
                     self.kernel.release(run_id, "Run 的环境已经不在")
@@ -527,7 +658,9 @@ class Dispatcher:
         if not fresh:
             self.blocked = ""
             return
-        if len(open_runs) >= self.config.max_runs:
+        # 一类名额满了不影响另一类
+        fresh = [t for t in fresh if not self._full(t["profile"] == FRONT)]
+        if not fresh:
             return
         try:
             await self._available(fresh)
@@ -536,11 +669,11 @@ class Dispatcher:
             return
         self.blocked = ""
         for task in fresh:
-            if len(self.kernel.open_runs()) >= self.config.max_runs:
-                return
+            if self._full(task["profile"] == FRONT):
+                continue
             try:
                 task = self.kernel.task(task["id"])  # 检查服务期间可能被取消了
-                if task["state"] != State.READY:
+                if task["state"] != State.READY or self._held(task):
                     continue
                 history = self._history(task)
                 run_id = self.kernel.start_run(task["id"])
@@ -558,23 +691,26 @@ class Dispatcher:
         try:
             profile, config = PROFILES[task["profile"]], self.config
             lifetime = min(task["timeout_s"] + config.wait_max + config.margin, MAX_LIFETIME)
-            step = "创建沙箱"
-            box = await self.call("sandbox", "POST", "/v1/sandboxes", timeout=config.create_timeout, body={
-                "run_id": live.name, "image": profile.image, "resources": asdict(profile.resources),
-                "egress": list(profile.egress), "max_lifetime_s": lifetime})
-            live.sandbox_id, live.expires_at = box["id"], float(box["expires_at"])
-            if not self._alive(live):
-                return
-            step = "登记沙箱凭证"
-            await self.put_grant(f"/v1/sandboxes/{live.sandbox_id}/grant", "sandbox",
-                                 live.sandbox_token, live.expires_at)
-            if not self._alive(live):
-                return
-            step = "放入项目"
-            if self.kernel.input(task["id"]):
-                await self._put_input(live, self.kernel.input_data(task["id"]))
+            if not profile.image:  # 没有沙箱
+                live.expires_at = time.time() + lifetime
+            else:
+                step = "创建沙箱"
+                box = await self.call("sandbox", "POST", "/v1/sandboxes", timeout=config.create_timeout, body={
+                    "run_id": live.name, "image": profile.image, "resources": asdict(profile.resources),
+                    "egress": list(profile.egress), "max_lifetime_s": lifetime})
+                live.sandbox_id, live.expires_at = box["id"], float(box["expires_at"])
                 if not self._alive(live):
                     return
+                step = "登记沙箱凭证"
+                await self.put_grant(f"/v1/sandboxes/{live.sandbox_id}/grant", "sandbox",
+                                     live.sandbox_token, live.expires_at)
+                if not self._alive(live):
+                    return
+                step = "放入项目"
+                if self.kernel.input(task["id"]):
+                    await self._put_input(live, self.kernel.input_data(task["id"]))
+                    if not self._alive(live):
+                        return
             step = "登记会话凭证"
             await self.put_grant(f"/v1/runs/{live.name}/grant", "memory",
                                  live.session_token, live.expires_at)
@@ -582,7 +718,14 @@ class Dispatcher:
                 return
             step = "启用模型 key"
             run = self.kernel.run(live.run_id)
+            if task["profile"] == FRONT:
+                if not (cap := self.kernel.cap(task["id"])):
+                    self._abort(live, Reason.BUDGET_EXHAUSTED, "project 预算已经全部分给子任务或花完")
+                    return
+                live.cap = cap  # 先记下，启用期间子任务降低上限能看出来
+                task = {**task, "budget_micros": cap}
             await self.proxy.enable(task, (run["lead_model"], run["worker_model"]), lifetime)
+            live.keyed = task["profile"] == FRONT
             if not self._alive(live):
                 return
             step = "启动 harness"
@@ -595,7 +738,7 @@ class Dispatcher:
                 "model": {"url": config.harness_model_url, "key": live.model_key},
                 "kernel": {"url": config.harness_kernel_url, "token": live.kernel_token},
                 "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
-                            "token": live.sandbox_token},
+                            "token": live.sandbox_token} if profile.image else None,
                 "memory": {"url": config.harness_memory_url, "token": live.session_token}}
             started = await self.call(
                 "sandbox", "POST", "/v1/harnesses", timeout=config.create_timeout,
@@ -624,7 +767,9 @@ class Dispatcher:
             raise ServiceError(f"连不上沙箱服务（{type(e).__name__}）") from None
 
     def _history(self, task: dict[str, Any]) -> list[str]:
-        """以前的问答，加上最近一次失败的原因。"""
+        """以前的问答，加上最近一次失败的原因。前台接着原来的对话，不需要。"""
+        if task["profile"] == FRONT:
+            return []
         full = self.kernel.task(task["id"])
         history = [
             f"以前的提问（模型提出）：{_clip(q['question'], HISTORY_LIMIT)}\n"

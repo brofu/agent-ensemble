@@ -26,6 +26,7 @@ from ..http_util import bearer, error, json_body, unauthorized
 from ..sandbox.provider import ResourceExceeded, workspace_path
 from .dispatcher import DETAIL_LIMIT, Dispatcher, Live, ServiceError
 from .kernel import Conflict, NotFound
+from .profiles import FRONT
 from .states import IllegalTransition, Reason, State
 
 log = logging.getLogger(__name__)
@@ -174,12 +175,117 @@ async def budget(request: web.Request, dispatcher: Dispatcher, live: Live) -> we
     return web.json_response({k: task[k] for k in ("budget_micros", "spent_micros")})
 
 
+# ---- 前台 ----
+
+
+def _front(dispatcher: Dispatcher, live: Live) -> None:
+    if dispatcher.kernel.run(live.run_id)["task_profile"] != FRONT:
+        raise Conflict("只有前台任务能用这个接口")
+
+
+def _child(dispatcher: Dispatcher, live: Live, request: web.Request) -> dict:
+    """只看得到自己的子任务，别的一律说没有。"""
+    _front(dispatcher, live)
+    task = dispatcher.kernel.task(int(request.match_info["id"]))
+    if task["parent_id"] != live.task_id:
+        raise NotFound(f"没有任务 {task['id']}")
+    return task
+
+
+def _brief(task: dict) -> dict:
+    keys = ("id", "profile", "state", "reason", "budget_micros", "spent_micros")
+    return {**{k: task[k] for k in keys}, "goal": task["contract"]["goal"]}
+
+
+@routes.get(PREFIX + "messages")
+@run_only
+async def messages(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    _front(dispatcher, live)
+    wait = float(request.query.get("wait", "0"))
+    if not 0 <= wait <= MAX_WAIT:
+        raise ValueError(f"wait 须在 0 到 {MAX_WAIT} 之间")
+    deadline = asyncio.get_running_loop().time() + wait
+    while True:
+        run = dispatcher.kernel.run(live.run_id)
+        if run["ended_at"]:
+            return _ended()
+        # 和取答复一样，调度器恢复执行之后才给
+        found = dispatcher.kernel.pending(live.task_id) if run["task_state"] == State.RUNNING else []
+        if found or asyncio.get_running_loop().time() >= deadline or dispatcher.stopping.is_set():
+            return web.json_response(
+                {"messages": [{k: m[k] for k in ("id", "role", "text", "data", "at")} for m in found]})
+        await asyncio.sleep(0.1)
+
+
+@routes.post(PREFIX + "reply")
+@run_only
+async def reply(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    body = await json_body(request, {"text", "upto"})
+    if not isinstance(body["text"], str):
+        raise ValueError("text 必须是文字")
+    more = dispatcher.kernel.reply(live.run_id, live.scrub(body["text"]), body["upto"])
+    dispatcher.wake.set()
+    return web.json_response({"pending": more})
+
+
+@routes.post(PREFIX + "propose")
+@run_only
+async def propose(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    _front(dispatcher, live)
+    body = await json_body(request, {"goal", "profile", "budget_micros"}, {"lead_tier", "worker_tier"})
+    if not isinstance(body["goal"], str):
+        raise ValueError("goal 必须是文字")
+    body["goal"] = live.scrub(body["goal"])
+    try:
+        task_id = await dispatcher.propose(live, **body)
+    except ServiceError as e:
+        return error(503, "unavailable", f"{e}，子任务没有建立，请稍后重试")
+    finally:
+        dispatcher.wake.set()
+    return web.json_response({"task_id": task_id})
+
+
+@routes.get(PREFIX + "tasks")
+@run_only
+async def tasks(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    _front(dispatcher, live)
+    return web.json_response({"tasks": [
+        _brief(t) for t in dispatcher.kernel.tasks() if t["parent_id"] == live.task_id]})
+
+
+@routes.get(PREFIX + r"tasks/{id:\d{1,15}}")
+@run_only
+async def show_task(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    task = _child(dispatcher, live, request)
+    delivery = next((r["delivery"] for r in reversed(task["runs"]) if r["delivery"]), None)
+    # 程序项的结果记录都带 evidence，人的判定不带
+    checked = next((e["data"] for e in reversed(task["events"]) if "evidence" in e["data"]), None)
+    questions = [{"question": q["question"], "answer": q["answer"]} for q in task["questions"]]
+    return web.json_response({
+        **_brief(task), "acceptance": task["contract"]["acceptance"], "delivery": delivery,
+        "checks": checked and {"results": checked["results"], "items": checked["items"]},
+        "question": questions[-1] if questions else None})
+
+
+@routes.post(PREFIX + r"tasks/{id:\d{1,15}}/redraft")
+@run_only
+async def redraft(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    task = _child(dispatcher, live, request)
+    feedback = (await json_body(request, {"feedback"}))["feedback"]
+    if not isinstance(feedback, str):
+        raise ValueError("feedback 必须是文字")
+    dispatcher.kernel.redraft(live.run_id, task["id"], live.scrub(feedback))
+    return web.json_response({})
+
+
 # ---- 提交 ----
 
 
 @routes.post(PREFIX + "submit")
 @run_only
 async def submit(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    if dispatcher.kernel.run(live.run_id)["task_profile"] == FRONT:
+        raise Conflict("前台任务不能提交验收")
     body = await json_body(request, {"summary", "artifacts", "known_issues"})
     summary = body["summary"]
     if not isinstance(summary, str):

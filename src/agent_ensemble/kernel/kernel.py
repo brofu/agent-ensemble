@@ -8,9 +8,24 @@ from pathlib import Path
 from typing import Any
 
 from . import contract as contracts
-from .profiles import PROFILES, TIERS, Profile
-from .states import RETRYABLE, Actor, Reason, State, check
+from .profiles import FRONT, PROFILES, TIERS, Profile
+from .states import FRONT_ONLY, RETRYABLE, Actor, IllegalTransition, Reason, State, check
 from .store import Store
+
+
+MAX_MESSAGE = 20000  # 一条消息、目标或意见的字符数上限
+MAX_NOTICE = 2000  # 通知里带的模型文字截到这么长
+MAX_PROPOSED = 5  # 同时等批准的子任务
+ENDED = (State.DONE, State.CANCELLED, State.FAILED)  # 不再占预算余额的状态
+NOTICES = {
+    "drafted": "子任务 {} 的契约起草好了，等人批准",
+    "draft_failed": "子任务 {} 的契约没有起草成",
+    "question": "子任务 {} 有提问，等人答复",
+    "review": "子任务 {} 的程序项通过了，等人判定",
+    "done": "子任务 {} 完成了",
+    "failed": "子任务 {} 失败了",
+    "cancelled": "子任务 {} 已取消",
+}
 
 
 class NotFound(LookupError):
@@ -39,6 +54,31 @@ def _nonempty(name: str, value: Any) -> None:
         raise ValueError(f"{name} 不能为空")
 
 
+def _text(name: str, value: Any) -> None:
+    _nonempty(name, value)
+    if len(value) > MAX_MESSAGE:
+        raise ValueError(f"{name} 不能超过 {MAX_MESSAGE} 字符")
+    value.encode()
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= MAX_NOTICE else text[:MAX_NOTICE] + "……（已截断）"
+
+
+def _is_front(task: sqlite3.Row) -> bool:
+    return task["profile"] == FRONT
+
+
+def _not_front(task: sqlite3.Row, what: str) -> None:
+    if _is_front(task):
+        raise Conflict(f"前台任务不能{what}")
+
+
+def _need_front(task: sqlite3.Row) -> None:
+    if not _is_front(task):
+        raise Conflict("只有前台任务能做这个操作")
+
+
 def _tier(profile: Profile, name: str, value: Any) -> str:
     if not isinstance(value, str) or value not in profile.tiers:
         raise ValueError(f"{name}必须是以下之一：{'、'.join(profile.tiers)}")
@@ -62,23 +102,21 @@ class Kernel:
         timeout_s: int = 3600,
         lead_tier: str | None = None,
         worker_tier: str | None = None,
+        tenant: str = "local",
     ) -> int:
         """新建 project 及其根任务，返回根任务编号。"""
         _nonempty("目标", goal)
         _positive("预算", budget_micros)
         _positive("尝试次数", max_attempts)
         _positive("时长上限", timeout_s)
-        if not isinstance(profile, str) or profile not in PROFILES:
-            raise ValueError(f"模板必须是以下之一：{'、'.join(PROFILES)}")
-        template = PROFILES[profile]
+        _nonempty("租户", tenant)
+        template = self._template(profile)
         lead_tier = _tier(template, "主模型档位", template.lead if lead_tier is None else lead_tier)
         worker_tier = _tier(
             template, "干活模型档位", template.worker if worker_tier is None else worker_tier)
         with self.store.write() as db:
             name = goal.strip().splitlines()[0][:80]
-            project = db.execute(
-                "INSERT INTO projects(name, created_at) VALUES (?, ?)", (name, _now())
-            ).lastrowid
+            project = self._project(db, name, tenant)
             task = db.execute(
                 "INSERT INTO tasks(project_id, state, contract, profile, budget_micros,"
                 " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
@@ -89,15 +127,43 @@ class Kernel:
             self._event(db, task, Actor.HUMAN, "created", {"goal": goal}, to_state=State.PROPOSED)
         return task
 
+    def create_chat(self, name: str, budget_micros: int, tenant: str = "local",
+                    lead_tier: str | None = None, worker_tier: str | None = None) -> int:
+        """新建一个和前台对话的 project，返回根任务编号。不需要批准，直接等人发消息。"""
+        _text("名称", name)
+        _positive("预算", budget_micros)
+        _nonempty("租户", tenant)
+        template = PROFILES[FRONT]
+        lead_tier = _tier(template, "主模型档位", template.lead if lead_tier is None else lead_tier)
+        worker_tier = _tier(
+            template, "干活模型档位", template.worker if worker_tier is None else worker_tier)
+        contract = {**contracts.draft(name), "acceptance": [
+            {"id": "close", "kind": "human", "description": "人宣布结束"}]}
+        contracts.check_shape(contract)
+        with self.store.write() as db:
+            project = self._project(db, name.strip().splitlines()[0][:80], tenant)
+            task = db.execute(
+                "INSERT INTO tasks(project_id, state, contract, profile, budget_micros,"
+                " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 3, 600, ?, ?, ?)",
+                (project, State.WAITING, _dump(contract), FRONT, budget_micros, lead_tier, worker_tier,
+                 _now()),
+            ).lastrowid
+            self._event(db, task, Actor.HUMAN, "created", {"goal": name}, to_state=State.WAITING)
+        return task
+
     def set_contract(self, task_id: int, contract: dict[str, Any], *,
-                     drafted_from: int | None = None, model: str = "") -> int:
+                     drafted_from: int | None = None, model: str = "", request: int = 0,
+                     questions: list[str] | None = None) -> int:
         """修改草稿，返回新版本号。批准后契约冻结，不能再改。
 
         模型起草时给出 drafted_from（起草所依据的版本）和型号：期间被改过就不覆盖。
+        request 是这次起草回应的重新起草请求；给了 questions 就同时通知上级“起草好了”。
         """
         contracts.check_shape(contract)
         with self.store.write() as db:
             task = self._task(db, task_id)
+            _not_front(task, "改契约")
             if drafted_from is not None and (task["state"], task["contract_version"]) != (
                     State.PROPOSED, drafted_from):
                 raise Conflict("起草期间契约被改过或任务状态变了，这次的结果没有保存。请查看后重新起草")
@@ -105,12 +171,17 @@ class Kernel:
                 raise Conflict("契约已冻结。要修改，请等任务失败后重开时提供新契约")
             if drafted_from is None:
                 return self._save_contract(db, task, contract)
-            return self._save_contract(db, task, contract, Actor.MODEL, model=model)
+            extra = {"request": request} if request else {}
+            version = self._save_contract(db, task, contract, Actor.MODEL, model=model, **extra)
+            if questions is not None:
+                self._notify(db, task, "drafted", {"questions": [_clip(q) for q in questions]})
+            return version
 
     def set_input(self, task_id: int, sha256: str, size: int, files: int, context: list[str]) -> None:
         """记录带入的项目。批准前可以换，批准后冻结。归档要先放到 input_path。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
+            _not_front(task, "带入项目")
             if task["state"] != State.PROPOSED:
                 raise Conflict(f"任务当前是 {task['state']}，只有 {State.PROPOSED} 的任务能带入项目")
             db.execute("INSERT OR REPLACE INTO inputs VALUES (?, ?, ?, ?, ?)",
@@ -139,6 +210,7 @@ class Kernel:
     def approvable(self, task_id: int, version: int) -> tuple[dict[str, Any], str]:
         """不改任何东西地检查能否批准，返回契约和模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
+        _not_front(task, "批准")
         contract = self._check_approval(task, version, self.input(task_id))
         if task["state"] != State.PROPOSED:
             raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.PROPOSED}")
@@ -156,6 +228,7 @@ class Kernel:
         """批准指定版本的契约。版本不符说明人看到的不是最新内容。"""
         with self.store.write() as db:
             task = self._task(db, task_id)
+            _not_front(task, "批准")
             record = self.input(task_id)
             self._check_approval(task, version, record)
             if probed is not None and probed != (record["sha256"] if record else ""):
@@ -167,6 +240,7 @@ class Kernel:
         _nonempty("答复", text)
         with self.store.write() as db:
             task = self._task(db, task_id)
+            _not_front(task, "答复提问，请直接发消息")
             self._move(db, task, State.READY, Actor.HUMAN, {"answer": text},
                        require=State.WAITING, run_id=run["id"]
                        if (run := self._open_run(db, task_id)) else None)
@@ -178,15 +252,42 @@ class Kernel:
     def cancel(self, task_id: int) -> None:
         with self.store.write() as db:
             task = self._task(db, task_id)
-            self._move(db, task, State.CANCELLED, Actor.HUMAN)
-            if run := self._open_run(db, task_id):
-                self._end_run(db, run["id"], "cancelled")
+            self._cancel(db, task)
+            if _is_front(task):  # 子任务一并取消
+                for child in self._children(db, task_id):
+                    if child["state"] not in ENDED:
+                        self._cancel(db, child)
+            self._notify(db, task, "cancelled", wake=False)
+
+    def _cancel(self, db: sqlite3.Connection, task: sqlite3.Row) -> None:
+        self._move(db, task, State.CANCELLED, Actor.HUMAN)
+        if run := self._open_run(db, task["id"]):
+            self._end_run(db, run["id"], "cancelled")
 
     def reopenable(self, task_id: int, **changes: Any) -> str:
         """不改任何东西地检查能否重开，返回模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
         self._check_reopen(task, self.input(task_id), **changes)
+        self._check_family(self.store.db, task, changes.get("budget_micros"), changes.get("contract"))
         return task["profile"]
+
+    def _check_family(self, db: sqlite3.Connection, task: sqlite3.Row, budget_micros: int | None,
+                      contract: dict[str, Any] | None) -> None:
+        """重开时和前台有关的限制：根任务的契约固定；子任务受根任务的总预算限制。"""
+        if _is_front(task) and contract is not None:
+            raise Conflict("前台任务的契约是固定的")
+        if task["parent_id"] is None:
+            return
+        root = self._task(db, task["parent_id"])
+        if not _is_front(root):
+            return
+        if root["state"] in (State.DONE, State.CANCELLED):
+            raise Conflict("所属的 project 已经结束，不能重开子任务")
+        # 这个子任务现在是失败状态，占用里算的是它已花的钱
+        left = root["budget_micros"] - root["spent_micros"] - (
+            self._committed(db, root["id"]) - task["spent_micros"])
+        if max(budget_micros or task["budget_micros"], task["spent_micros"]) > left:
+            raise ValueError(f"project 预算不够：最多还能给这个任务 {max(0, left) / 1_000_000:.6f} 美元")
 
     @staticmethod
     def _check_reopen(task: sqlite3.Row, record: dict | None, budget_micros: int | None = None,
@@ -220,6 +321,7 @@ class Kernel:
             task = self._task(db, task_id)
             lead_tier, worker_tier = self._check_reopen(
                 task, self.input(task_id), budget_micros, contract, lead_tier, worker_tier)
+            self._check_family(db, task, budget_micros, contract)
             data = {"budget_micros": budget_micros,
                     "lead_tier": lead_tier, "worker_tier": worker_tier}
             self._move(db, task, State.READY, Actor.HUMAN, data, require=State.FAILED)
@@ -243,6 +345,7 @@ class Kernel:
             run = self._open_run(db, task_id) if task["state"] == State.READY else None
             if run:
                 self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run["id"])
+                self._count_turn(db, task)
                 return run["id"]
             check(State(task["state"]), State.RUNNING, Actor.SCHEDULER)
             run_id = db.execute(
@@ -256,8 +359,15 @@ class Kernel:
             if previous is None or previous["outcome"] != "released":
                 db.execute("UPDATE tasks SET attempts_used = attempts_used + 1 WHERE id = ?",
                            (task_id,))
+            self._count_turn(db, task)
             self._move(db, task, State.RUNNING, Actor.SCHEDULER, run_id=run_id)
             return run_id
+
+    @staticmethod
+    def _count_turn(db: sqlite3.Connection, task: sqlite3.Row) -> None:
+        """前台回复后尝试次数归零，沿用或接替原 Run 时也至少算一次，崩溃重试才有退避和上限。"""
+        if _is_front(task):
+            db.execute("UPDATE tasks SET attempts_used = max(attempts_used, 1) WHERE id = ?", (task["id"],))
 
     def fail_run(self, run_id: int, reason: Reason, detail: str = "") -> State:
         """Run 没有做成。可重试且还有次数就回到就绪，否则任务失败。"""
@@ -283,6 +393,7 @@ class Kernel:
             raise ValueError("交付包必须是一个对象")
         with self.store.write() as db:
             task, _ = self._active(db, run_id)
+            _not_front(task, "提交验收")
             self._move(db, task, State.ACCEPTING, Actor.RUN, run_id=run_id)
             self._end_run(db, run_id, "submitted", delivery=delivery)
 
@@ -291,12 +402,228 @@ class Kernel:
         _nonempty("问题", question)
         with self.store.write() as db:
             task, _ = self._active(db, run_id)
+            _not_front(task, "提问，请直接回复")
             question_id = db.execute(
                 "INSERT INTO questions(task_id, run_id, question) VALUES (?, ?, ?)",
                 (task["id"], run_id, question),
             ).lastrowid
             self._move(db, task, State.WAITING, Actor.RUN, {"question": question}, run_id=run_id)
+            self._notify(db, task, "question", {"question": _clip(question)})
             return question_id
+
+    # ---- 前台：对话、派生子任务、预算 ----
+
+    def message(self, task_id: int, text: str) -> int:
+        """人发给前台的消息，返回消息编号。"""
+        _text("消息", text)
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            _need_front(task)
+            state = task["state"]
+            if state == State.FAILED and task["reason"] == Reason.BUDGET_EXHAUSTED:
+                raise Conflict("预算已用完，请先提高总预算")
+            if state not in (State.WAITING, State.READY, State.RUNNING, State.FAILED):
+                raise Conflict(f"任务当前是 {state}，不能再发消息")
+            message_id = self._say(db, task_id, "human", text)
+            if state in (State.WAITING, State.FAILED):
+                run = self._open_run(db, task_id)
+                self._move(db, task, State.READY, Actor.HUMAN, {"message": message_id},
+                           run_id=run["id"] if run else None)
+                if state == State.FAILED:
+                    db.execute("UPDATE tasks SET attempts_used = 0 WHERE id = ?", (task_id,))
+            return message_id
+
+    def messages(self, task_id: int, after: int = 0) -> list[dict[str, Any]]:
+        rows = self.store.db.execute(
+            "SELECT * FROM messages WHERE task_id = ? AND id > ? ORDER BY id", (task_id, after))
+        return [{**dict(r), "data": json.loads(r["data"])} for r in rows.fetchall()]
+
+    def pending(self, task_id: int) -> list[dict[str, Any]]:
+        """前台还没处理的消息：人和系统发的、在它回复过的位置之后的。"""
+        upto = self.store.db.execute(
+            "SELECT coalesce(max(upto), 0) FROM messages WHERE task_id = ? AND role = 'front'",
+            (task_id,)).fetchone()[0]
+        return [m for m in self.messages(task_id, upto) if m["role"] != "front"]
+
+    def reply(self, run_id: int, text: str, upto: int) -> bool:
+        """前台回复，处理到第 upto 条。返回是否还有未处理的消息。"""
+        _text("回复", text)
+        _positive("upto", upto)
+        with self.store.write() as db:
+            task = self._front_turn(db, run_id)
+            if upto not in {m["id"] for m in self.pending(task["id"])}:
+                raise ValueError("upto 必须是一条还没处理的消息的编号")
+            self._say(db, task["id"], "front", text, run_id=run_id, upto=upto)
+            db.execute("UPDATE tasks SET attempts_used = 0 WHERE id = ?", (task["id"],))
+            if self.pending(task["id"]):
+                return True
+            self._move(db, task, State.WAITING, Actor.RUN, run_id=run_id)
+            return False
+
+    def propose(self, run_id: int, goal: str, profile: str, budget_micros: int,
+                lead_tier: str | None = None, worker_tier: str | None = None) -> int:
+        """前台派生子任务，返回编号。只是提议，人批准后才执行。"""
+        _text("目标", goal)
+        _positive("预算", budget_micros)
+        template = self._template(profile)
+        lead_tier = _tier(template, "主模型档位", template.lead if lead_tier is None else lead_tier)
+        worker_tier = _tier(
+            template, "干活模型档位", template.worker if worker_tier is None else worker_tier)
+        with self.store.write() as db:
+            root = self._front_turn(db, run_id)
+            if sum(c["state"] == State.PROPOSED for c in self._children(db, root["id"])) >= MAX_PROPOSED:
+                raise Conflict(f"等批准的子任务最多 {MAX_PROPOSED} 个，请先让人处理")
+            left = root["budget_micros"] - self._committed(db, root["id"]) - root["spent_micros"]
+            if budget_micros > left:
+                raise ValueError(f"project 预算不够：还剩 {max(0, left) / 1_000_000:.6f} 美元")
+            task = db.execute(
+                "INSERT INTO tasks(project_id, parent_id, state, contract, profile, budget_micros,"
+                " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 3, 3600, ?, ?, ?)",
+                (root["project_id"], root["id"], State.PROPOSED, _dump(contracts.draft(goal)), profile,
+                 budget_micros, lead_tier, worker_tier, _now()),
+            ).lastrowid
+            self._event(db, task, Actor.RUN, "created", {"goal": goal}, run_id, to_state=State.PROPOSED)
+        return task
+
+    def withdraw(self, run_id: int, task_id: int) -> None:
+        """撤销这个 Run 派生、还在提议中的子任务，派生没做完时回滚用。Run 结束了也要能撤。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if not db.execute("SELECT 1 FROM events WHERE task_id = ? AND run_id = ? AND kind = 'created'"
+                              " AND actor = ?", (task_id, run_id, Actor.RUN)).fetchone():
+                raise Conflict("只能撤销这次 Run 派生的子任务")
+            if task["state"] != State.CANCELLED:  # 取消根任务时已经一起取消了
+                self._move(db, task, State.CANCELLED, Actor.SCHEDULER, {"detail": "派生没有完成，撤销"},
+                           require=State.PROPOSED, run_id=run_id)
+
+    def redraft(self, run_id: int, task_id: int, feedback: str) -> None:
+        """前台请内核按意见重新起草子任务的契约。"""
+        _text("意见", feedback)
+        with self.store.write() as db:
+            root = self._front_turn(db, run_id)
+            task = self._task(db, task_id)
+            if task["parent_id"] != root["id"]:
+                raise NotFound(f"没有任务 {task_id}")
+            if task["state"] != State.PROPOSED:
+                raise Conflict(f"任务当前是 {task['state']}，只有 {State.PROPOSED} 的任务能重新起草")
+            self._event(db, task_id, Actor.RUN, "redraft", {"feedback": feedback}, run_id)
+
+    def undrafted(self) -> list[dict[str, Any]]:
+        """该自动起草的子任务：从没起草过，或有还没回应的重新起草请求。只看库里的记录。"""
+        db, found = self.store.db, []
+        rows = db.execute("SELECT id, contract_version FROM tasks WHERE state = ? AND parent_id IS NOT NULL"
+                          " ORDER BY id", (State.PROPOSED,)).fetchall()
+        for row in rows:
+            attempted, covered, request, feedback = False, 0, 0, ""
+            for e in db.execute("SELECT id, actor, kind, data FROM events WHERE task_id = ?"
+                                " AND kind IN ('contract', 'draft_failed', 'redraft') ORDER BY id",
+                                (row["id"],)).fetchall():
+                data = json.loads(e["data"])
+                if e["kind"] == "redraft":
+                    request, feedback = e["id"], data["feedback"]
+                    continue
+                attempted = True
+                # 人改过契约，之前的请求就作废
+                covered = max(covered, e["id"] if e["actor"] == Actor.HUMAN else data.get("request", 0))
+            if request > covered or not (attempted or request):
+                found.append({"task_id": row["id"], "version": row["contract_version"],
+                              "request": request, "feedback": feedback})
+        return found
+
+    def draft_request(self, task_id: int) -> int:
+        """最近一次重新起草请求的编号，没有则 0。"""
+        return self.store.db.execute(
+            "SELECT coalesce(max(id), 0) FROM events WHERE task_id = ? AND kind = 'redraft'",
+            (task_id,)).fetchone()[0]
+
+    def draft_failed(self, task_id: int, version: int, request: int, error: str) -> None:
+        """记下自动起草失败并通知上级。期间任务或契约变了就什么都不记。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            if (task["state"], task["contract_version"]) != (State.PROPOSED, version):
+                return
+            self._event(db, task_id, Actor.SCHEDULER, "draft_failed", {"request": request, "error": error})
+            self._notify(db, task, "draft_failed", {"error": _clip(error)})
+
+    def raise_budget(self, task_id: int, budget_micros: int) -> None:
+        """提高 project 的总预算。因预算用完而失败的前台随之恢复。"""
+        _positive("预算", budget_micros)
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            _need_front(task)
+            if task["state"] in (State.DONE, State.CANCELLED):
+                raise Conflict(f"任务当前是 {task['state']}，不能再改预算")
+            if budget_micros < task["budget_micros"]:
+                raise ValueError("新预算不能低于原预算，因为它包含已花掉的部分")
+            self._event(db, task_id, Actor.HUMAN, "budget", {"budget_micros": budget_micros})
+            db.execute("UPDATE tasks SET budget_micros = ? WHERE id = ?", (budget_micros, task_id))
+            if task["state"] == State.FAILED and task["reason"] == Reason.BUDGET_EXHAUSTED:
+                self._move(db, task, State.READY, Actor.HUMAN, {"budget_micros": budget_micros})
+                db.execute("UPDATE tasks SET attempts_used = 0 WHERE id = ?", (task_id,))
+
+    def close(self, task_id: int) -> None:
+        """人结束 project。"""
+        with self.store.write() as db:
+            task = self._task(db, task_id)
+            _need_front(task)
+            if task["state"] != State.WAITING:
+                raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.WAITING}")
+            if left := [c["id"] for c in self._children(db, task_id) if c["state"] not in ENDED]:
+                raise Conflict("还有没结束的子任务：" + "、".join(map(str, left)))
+            run = self._open_run(db, task_id)
+            self._move(db, task, State.DONE, Actor.HUMAN, run_id=run["id"] if run else None)
+            if run:
+                self._end_run(db, run["id"], "released")
+
+    def committed(self, root: int) -> int:
+        """子任务占掉的预算：没结束的按预算和已花中大的算，结束的按已花算。"""
+        return self._committed(self.store.db, root)
+
+    def cap(self, root: int) -> int:
+        """前台自己累计能花的上限。"""
+        return max(0, self._task(self.store.db, root)["budget_micros"] - self.committed(root))
+
+    @staticmethod
+    def _committed(db: sqlite3.Connection, root: int) -> int:
+        return db.execute(
+            "SELECT coalesce(sum(CASE WHEN state IN (?, ?, ?) THEN spent_micros"
+            " ELSE max(budget_micros, spent_micros) END), 0) FROM tasks WHERE parent_id = ?",
+            (*ENDED, root)).fetchone()[0]
+
+    @staticmethod
+    def _children(db: sqlite3.Connection, root: int) -> list[sqlite3.Row]:
+        return db.execute("SELECT * FROM tasks WHERE parent_id = ? ORDER BY id", (root,)).fetchall()
+
+    def _front_turn(self, db: sqlite3.Connection, run_id: int) -> sqlite3.Row:
+        """前台正在执行中的 Run 才能提的请求。返回根任务。"""
+        task, _ = self._active(db, run_id)
+        _need_front(task)
+        if task["state"] != State.RUNNING:
+            raise Conflict("任务不在执行中")
+        return task
+
+    @staticmethod
+    def _say(db: sqlite3.Connection, task_id: int, role: str, text: str, data: dict[str, Any] | None = None,
+             run_id: int | None = None, upto: int | None = None) -> int:
+        return db.execute(
+            "INSERT INTO messages(task_id, run_id, role, text, data, upto, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task_id, run_id, role, text, _dump(data or {}), upto, _now())).lastrowid
+
+    def _notify(self, db: sqlite3.Connection, task: sqlite3.Row, kind: str,
+                data: dict[str, Any] | None = None, *, wake: bool = True) -> None:
+        """子任务有进展时给前台根任务留一条消息，前台在等着就唤醒它。"""
+        if task["parent_id"] is None:
+            return
+        root = self._task(db, task["parent_id"])
+        if not _is_front(root) or root["state"] in (State.DONE, State.CANCELLED):
+            return
+        data = {"task_id": task["id"], "kind": kind, **(data or {})}
+        self._say(db, root["id"], "system", NOTICES[kind].format(task["id"]), data)
+        if wake and root["state"] == State.WAITING:
+            run = self._open_run(db, root["id"])
+            self._move(db, root, State.READY, Actor.SCHEDULER, {"task_id": task["id"], "kind": kind},
+                       run_id=run["id"] if run else None)
 
     def record_spent(self, task_id: int, micros: int) -> None:
         """任务累计花费，只增不减。"""
@@ -329,8 +656,10 @@ class Kernel:
                     db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
             if any(i["kind"] == "human" for i in json.loads(task["contract"])["acceptance"]):
                 self._event(db, task["id"], Actor.VERIFIER, "checked", data, run_id)
+                self._notify(db, task, "review")
                 return State.ACCEPTING
             self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
+            self._notify(db, task, "done")
             return State.DONE
 
     def review(self, task_id: int, run_id: int, results: dict[str, bool], comment: str = "") -> State:
@@ -341,6 +670,7 @@ class Kernel:
         comment.encode()
         with self.store.write() as db:
             task = self._task(db, task_id)
+            _not_front(task, "判定人工项")
             self._accepting(db, task, run_id)
             if not self._checked(db, run_id):
                 raise Conflict("程序项还没有验收完")
@@ -352,6 +682,7 @@ class Kernel:
             self._event(db, task["id"], Actor.HUMAN, "reviewed", data, run_id)
             if passed:
                 self._move(db, task, State.DONE, Actor.VERIFIER, data, run_id=run_id)
+                self._notify(db, task, "done")
                 return State.DONE
             return self._retry_or_fail(
                 db, task, Reason.ACCEPTANCE_FAILED, Actor.VERIFIER, run_id, data)
@@ -390,8 +721,18 @@ class Kernel:
 
     # ---- 查询 ----
 
-    def tasks(self) -> list[dict[str, Any]]:
-        rows = self.store.db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+    def owned(self, tenant: str, task_id: int) -> None:
+        """不属于该租户的任务当作不存在。"""
+        if not self.store.db.execute(
+                "SELECT 1 FROM tasks t JOIN projects p ON p.id = t.project_id"
+                " WHERE t.id = ? AND p.tenant_id = ?", (task_id, tenant)).fetchone():
+            raise NotFound(f"没有任务 {task_id}")
+
+    def tasks(self, tenant: str | None = None) -> list[dict[str, Any]]:
+        """tenant 为 None 时不过滤，只给内核内部用。"""
+        rows = self.store.db.execute(
+            "SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id"
+            " WHERE ? IS NULL OR p.tenant_id = ? ORDER BY t.id", (tenant, tenant)).fetchall()
         return [self._view(r) for r in rows]
 
     def task(self, task_id: int) -> dict[str, Any]:
@@ -413,7 +754,7 @@ class Kernel:
     def run(self, run_id: int) -> dict[str, Any]:
         """一个 Run，附带任务当前的状态。"""
         row = self.store.db.execute(
-            "SELECT r.*, t.state AS task_state FROM runs r JOIN tasks t ON t.id = r.task_id"
+            "SELECT r.*, t.state AS task_state, t.profile AS task_profile FROM runs r JOIN tasks t ON t.id = r.task_id"
             " WHERE r.id = ?", (run_id,)).fetchone()
         if row is None:
             raise NotFound(f"没有 Run {run_id}")
@@ -424,6 +765,19 @@ class Kernel:
         return [self.run(r["id"]) for r in rows.fetchall()]
 
     # ---- 内部 ----
+
+    @staticmethod
+    def _template(profile: Any) -> Profile:
+        """人和前台能选的模板：有沙箱的那些。"""
+        names = [name for name, p in PROFILES.items() if p.image]
+        if not isinstance(profile, str) or profile not in names:
+            raise ValueError(f"模板必须是以下之一：{'、'.join(names)}")
+        return PROFILES[profile]
+
+    @staticmethod
+    def _project(db: sqlite3.Connection, name: str, tenant: str) -> int:
+        return db.execute("INSERT INTO projects(name, created_at, tenant_id) VALUES (?, ?, ?)",
+                          (name, _now(), tenant)).lastrowid
 
     @staticmethod
     def _view(row: sqlite3.Row) -> dict[str, Any]:
@@ -474,6 +828,8 @@ class Kernel:
         target = State.READY if retry else State.FAILED
         self._move(db, task, target, actor, {"reason": reason, **data}, run_id=run_id,
                    reason=None if retry else reason)
+        if not retry:
+            self._notify(db, task, "failed", {"reason": reason})
         return target
 
     def _move(self, db: sqlite3.Connection, task: sqlite3.Row, target: State, actor: Actor,
@@ -484,6 +840,13 @@ class Kernel:
         if require is not None and current is not require:
             raise Conflict(f"任务当前是 {current}，此操作要求 {require}")
         check(current, target, actor)
+        if (current, target, actor) in FRONT_ONLY:
+            # 撤销只用于前台派生的子任务，另两项只用于前台根任务
+            owner = task
+            if target is State.CANCELLED:
+                owner = None if task["parent_id"] is None else self._task(db, task["parent_id"])
+            if owner is None or not _is_front(owner) or owner["parent_id"] is not None:
+                raise IllegalTransition(f"{current} -> {target}（由 {actor} 触发）只用于前台")
         db.execute("UPDATE tasks SET state = ?, reason = ? WHERE id = ?",
                    (target, reason, task["id"]))
         self._event(db, task["id"], actor, "state", data, run_id, current, target)

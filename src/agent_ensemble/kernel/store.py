@@ -5,8 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 5  # 表结构版本，记在 PRAGMA user_version
-UPGRADABLE = (4,)  # 只是少了新表，建表时补上即可
+VERSION = 6  # 表结构版本，记在 PRAGMA user_version
+UPGRADABLE = (4, 5)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -15,7 +15,8 @@ INSERT INTO instance SELECT lower(hex(randomblob(6))) WHERE NOT EXISTS (SELECT 1
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'local'
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,6 +62,20 @@ CREATE TABLE IF NOT EXISTS questions (
     question TEXT NOT NULL,
     answer TEXT
 );
+CREATE TABLE IF NOT EXISTS messages (  -- 前台根任务上的对话
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    run_id INTEGER REFERENCES runs(id),
+    role TEXT NOT NULL CHECK (role IN ('human', 'front', 'system')),
+    text TEXT NOT NULL,
+    data TEXT NOT NULL,
+    upto INTEGER,          -- 前台回复处理到哪一条
+    at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS messages_no_update BEFORE UPDATE ON messages
+BEGIN SELECT RAISE(ABORT, 'messages are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages
+BEGIN SELECT RAISE(ABORT, 'messages are append-only'); END;
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -109,8 +124,15 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
-        # 建表和写版本号放在同一事务里，中途退出不会留下没有版本号的库
-        self.db.executescript(f"BEGIN IMMEDIATE;{SCHEMA}PRAGMA user_version = {VERSION};COMMIT;")
+        columns = [r["name"] for r in self.db.execute("PRAGMA table_info(projects)")]
+        upgrade = "ALTER TABLE projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';" \
+            if columns and "tenant_id" not in columns else ""
+        # 升级、建表和写版本号放在同一事务里，中途失败旧库原样不动
+        try:
+            self.db.executescript(f"BEGIN IMMEDIATE;{upgrade}{SCHEMA}PRAGMA user_version = {VERSION};COMMIT;")
+        except BaseException:
+            self.db.close()  # 未提交的事务随连接关闭回滚
+            raise
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:

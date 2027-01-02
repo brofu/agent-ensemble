@@ -531,10 +531,157 @@ async function long(browser) {
   assert((await contract.innerText()).includes("约束第 11 条"));
 }
 
+/** 整份计划：顺序和提醒、起草没好不能批准、展开状态和版本变化、一次批准、前置失败后停住和取消。 */
+async function plan(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/p/${TASK}`);
+  const card = page.locator("article.plan");
+  const row = (id) => card.locator(`li[data-task="${id}"]`);
+  const approve = card.getByRole("button", { name: "全部批准并开始（3 个）" });
+  await card.getByRole("heading", { name: "一份计划，3 个任务" }).waitFor();
+  assert.strictEqual(await page.locator("article.decide").count(), 1);  // 不再逐张批准
+  assert.deepStrictEqual(await card.locator("li[data-task]").evaluateAll((all) => all.map((n) => n.dataset.task)),
+    ["2", "3", "4"]);
+  assert((await card.innerText()).includes("合计预算 $3.00，批准后 project 还剩 $7.00 没有占用"));
+  await row(2).getByText("可以马上开始").waitFor();
+  await row(4).getByText("等任务 2、3 通过后开始").waitFor();
+  await row(4).getByText("起草中").waitFor();
+  assert(await approve.isDisabled());
+  await need("fail_draft");
+  await row(4).getByText("起草失败", { exact: true }).waitFor();
+  await row(4).getByText("标准没有起草成：模型服务不可用").waitFor();
+  assert(await approve.isDisabled());
+  await need("draft");
+  await row(4).getByText("可以批准").waitFor();
+  assert(await approve.isEnabled());
+  assert((await row(4).innerText()).includes("补了 2 条假设"));
+  assert((await row(4).innerText()).includes("起草时的问题：结论主要给谁看？") === false);
+  assert((await row(3).innerText()).includes("没有程序检查"));
+  assert((await row(2).innerText()).includes("由谁判：程序 1 条、你 1 条"));
+  assert(!await card.getByText("没有任务负责检查").isVisible());  // 任务 4 依赖其余全部
+  if (SHOTS) {
+    for (const [device, viewport] of [["desktop", { width: 1280, height: 1100 }], ["phone", { width: 390, height: 1300 }]]) {
+      await page.setViewportSize(viewport);
+      if (device === "phone") await page.locator('button[data-tab="panel"]').click();
+      await card.screenshot({ path: `${SHOTS}/plan-${device}.png` });
+    }
+    await page.locator('button[data-tab="chat"]').evaluate((n) => n.click());
+    await page.setViewportSize(DESKTOP);
+  }
+
+  // 展开改由谁判，刷新过后还开着、填的还在
+  await row(2).getByText("完整标准和修改").click();
+  const first = row(2).locator("article.decide");
+  assert(!await first.getByRole("button", { name: "批准", exact: true }).isVisible());
+  await first.getByRole("button", { name: "要求修改" }).waitFor();
+  await first.getByRole("button", { name: "取消任务" }).waitFor();
+  await row(3).getByText("完整标准和修改").click();
+  const second = row(3).locator("article.decide");
+  await second.getByRole("group", { name: "理由分类有原话支撑" }).getByRole("radio", { name: "你来判" }).check();
+  await page.waitForTimeout(4500);
+  assert(await first.isVisible() && await second.getByRole("button", { name: "保存改动" }).isVisible());
+  await approve.click();
+  await card.getByRole("alert").filter({ hasText: "任务 3 的“由谁判”有没保存的改动" }).waitFor();
+
+  // 版本变了：该行提示，看过才算；别的行正在改的不受影响
+  await need("bump");
+  await row(2).getByText("标准已更新，请重新看").waitFor();
+  assert(await approve.isDisabled());
+  await row(2).locator(".stale").waitFor();
+  assert(await second.getByRole("group", { name: "理由分类有原话支撑" }).getByRole("radio", { name: "你来判" }).isChecked());
+  await row(2).getByRole("button", { name: "看过了" }).click();
+  await first.locator(".contract").getByText("补上 2026 年下半年").waitFor();
+  assert.strictEqual(await row(2).locator(".stale").count(), 0);
+  await second.getByRole("group", { name: "理由分类有原话支撑" }).getByRole("radio", { name: "模型按规则" }).check();
+  assert(await approve.isEnabled());
+  await row(4).getByText("前置任务的标准后来改过").waitFor();
+  await row(4).getByRole("button", { name: "重新起草" }).click();
+  await row(4).getByText("标准已更新，请重新看").waitFor();
+  await row(4).getByText("起草时的问题：结论主要给谁看？").waitFor();
+  assert.strictEqual(await row(4).getByText("前置任务的标准后来改过").count(), 0);
+  assert(await approve.isDisabled());
+  await row(4).getByText("完整标准和修改").click();  // 重新展开也算看过
+  await row(4).locator("article.decide").waitFor();
+  await row(4).getByText("标准已更新").waitFor({ state: "hidden" });
+  await approve.waitFor();
+  assert(await approve.isEnabled());
+  await page.setViewportSize(PHONE);
+  await page.locator('button[data-tab="panel"]').click();
+  await noSideScroll(page, "计划卡片");
+  await page.setViewportSize(DESKTOP);
+
+  await approve.click();
+  const dialog = page.locator("dialog");
+  const asked = await dialog.innerText();
+  assert(asked.includes("批准这 3 个任务") && asked.includes("$3.00") && /还有 \d+ 条提醒没处理/.test(asked), asked);
+  await dialog.getByRole("button", { name: "批准并开始" }).click();
+  await card.waitFor({ state: "detached" });
+  await page.locator(".panel .list li", { hasText: "任务 4 ·" }).getByText("等任务 2、3 验收通过").waitFor();
+
+  await need("fail_a");
+  const stuck = page.locator("article.decide", { hasText: "任务 2 失败，任务 4 停住了" });
+  await stuck.getByRole("button", { name: "重开任务" }).waitFor();
+  await stuck.getByRole("button", { name: "取消任务" }).click();
+  assert((await dialog.innerText()).includes("依赖它的任务 4 会一起取消"));
+  await dialog.getByRole("button", { name: "再想想" }).click();
+  // 任务详情里同样给出决定和前后关系
+  await stuck.getByRole("link", { name: "任务 2", exact: true }).click();
+  await page.locator(".page.detail").getByText("后续：任务 4").waitFor();
+  await page.locator("article.decide", { hasText: "停住了" }).waitFor();
+  await page.goto(`${BASE}/#/p/${TASK}/dashboard`);
+  await page.locator('tr[data-id="4"] td[data-label="前置"]', { hasText: "2、3" }).waitFor();
+  assert.strictEqual(await page.locator('tr[data-id="2"] td[data-label="前置"]').innerText(), "—");
+  await page.setViewportSize(PHONE);
+  await noSideScroll(page, "仪表盘");
+  await page.getByRole("link", { name: "分列" }).click();
+  await page.locator(".column li", { hasText: "前置：2、3" }).waitFor();
+  await noSideScroll(page, "分列");
+  await page.setViewportSize(DESKTOP);
+  await page.goto(`${BASE}/#/p/${TASK}`);
+  await stuck.getByRole("button", { name: "取消任务" }).click();
+  await dialog.getByRole("button", { name: "取消任务" }).click();
+  await stuck.waitFor({ state: "detached" });
+  await page.locator(".panel .list li", { hasText: "任务 4 ·" }).getByText("已取消").waitFor();
+  await inert(page);
+}
+
+/** 单张卡片和计划卡片互换时正在填的不丢；有一个任务的检查是空的，错误标到那一行，一个都不批准。 */
+async function vacuous(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/p/${TASK}`);
+  const card = page.locator("article.plan");
+  const note = page.getByLabel("修改意见");
+  await page.getByRole("button", { name: "要求修改" }).click();
+  await note.fill("先别急，我还在写");
+  await need("more");
+  await card.locator('li[data-task="2"] details[open]').waitFor();
+  assert.strictEqual(await card.locator('li[data-task="2"]').getByLabel("修改意见").inputValue(), "先别急，我还在写");
+  await card.getByText("没有任务负责检查合起来的结果。").waitFor();
+  await card.getByRole("button", { name: "全部批准并开始（3 个）" }).click();
+  await page.locator("dialog").getByRole("button", { name: "批准并开始" }).click();
+  const marked = card.locator('li[data-task="3"] .failed-approval');
+  await marked.waitFor();
+  assert((await marked.innerText()).includes("在没有任何产物时也能通过"));
+  await card.locator(":scope > .error", { hasText: "任务 3：没有批准" }).waitFor();
+  assert.strictEqual(await card.locator(".failed-approval:not([hidden])").count(), 1);
+  await card.getByText("没有任务负责检查合起来的结果。").waitFor();
+  await inert(page);
+  await page.setViewportSize(PHONE);
+  await page.locator('button[data-tab="panel"]').click();
+  await noSideScroll(page, "批准失败");
+  assert(errors.every((e) => e.includes("409")), errors.join("\n"));
+  errors.length = 0;
+  await page.setViewportSize(DESKTOP);
+  await need("fewer");
+  await card.waitFor({ state: "detached" });
+  assert.strictEqual(await note.inputValue(), "先别急，我还在写");
+  await page.getByRole("button", { name: "批准", exact: true }).waitFor();
+}
+
 (async () => {
   const browser = await chromium.launch();
   try {
-    await { flow, stale, preview, answers, dashboard, kinds, judge, long }[SCENARIO](browser);
+    await { flow, stale, preview, answers, dashboard, kinds, judge, long, plan, vacuous }[SCENARIO](browser);
     assert.deepStrictEqual(errors, []);
   } finally {
     await browser.close();

@@ -1,9 +1,10 @@
 // 路由，以及列表和 project 主页。
 import {
-  PROFILES, api, button, confirmBox, dollars, el, localize, markdown, money, poll, reconcile, time,
+  PROFILES, api, button, confirmBox, dependents, dollars, el, localize, markdown, money, poll, reconcile, time,
 } from "./ui.js";
 import { dashboardPage } from "./dashboard.js";
-import { badge, decision, draftQuestions, taskPage, waitingText } from "./task.js";
+import { badge, decision, draftQuestions, links, taskPage, waitingText } from "./task.js";
+import { planEntry, typed } from "./plan.js";
 
 const app = document.getElementById("app");
 const goalLine = (goal) => goal.trim().split("\n")[0].slice(0, 80);
@@ -22,7 +23,8 @@ function projectState(task) {
 const taskRow = (t) => el("li", {},
   el("a", { href: `#/t/${t.id}` }, `任务 ${t.id} · ${goalLine(t.goal ?? t.contract.goal)}`),
   el("span", { class: "meta" }, badge(t), ` ${PROFILES[t.profile]} · ${money(t.spent_micros)} / ${money(t.budget_micros)}`,
-    t.waiting_for ? ` · ${waitingText(t)}` : ""));
+    t.waiting_for ? ` · ${waitingText(t)}` : ""),
+  links(t) && el("span", { class: "meta" }, links(t)));
 
 // ---- 列表 ----
 
@@ -243,7 +245,7 @@ function projectPage(id, signal) {
     // 要人决定的子任务读完整记录
     const full = await Promise.all(p.tasks
       .filter((t) => ["proposed", "accepting", "waiting"].includes(t.state)
-        || t.state === "failed" && t.reason === "budget_exhausted")
+        || t.state === "failed" && (t.reason === "budget_exhausted" || dependents(p.tasks, t.id).length))
       .map((t) => api("GET", `/v1/tasks/${t.id}`, undefined, signal)));
     if (signal.aborted) return;
     const root = p.root;
@@ -252,8 +254,18 @@ function projectPage(id, signal) {
       ` 已用 ${money(p.total_spent_micros)} / 总预算 ${money(root.budget_micros)}`);
 
     const ended = ["done", "cancelled"].includes(root.state);
-    const pending = full.map((t) => decision(t, (task) => draftQuestions(talk.messages, task), () => refresh(), drafted))
+    const ask = (task) => draftQuestions(talk.messages, task);
+    const plan = full.filter((t) => t.state === "proposed");
+    const planned = plan.length > 1;  // 两个以上一起批准
+    const pending = full.filter((t) => !planned || t.state !== "proposed")
+      .map((t) => decision(t, ask, () => refresh(), drafted, { stalled: dependents(p.tasks, t.id) }))
       .filter(Boolean);
+    if (planned) {
+      pending.unshift(planEntry(cards, { plan, all: p.tasks, drafted, questions: ask, refresh: () => refresh(),
+        project: id, left: root.budget_micros - p.committed_micros - p.front_spent_micros }));
+    } else {  // 计划只剩一个任务时，展开里正在填的卡片搬出来接着用
+      for (const node of cards.querySelectorAll('.plan [data-key^="decide-"]')) if (typed(node)) cards.append(node);
+    }
     if (root.state === "failed" && root.reason === "budget_exhausted") {
       pending.unshift({ key: "root-budget", sig: [root.budget_micros], build: () => el("article",
         { class: "card decide" }, el("h3", {}, "总预算用完了"),
@@ -264,7 +276,8 @@ function projectPage(id, signal) {
     count.textContent = pending.length ? String(pending.length) : "";
     budget.update(p);
     reconcile(tasks, p.tasks.length ? p.tasks.map((t) => ({
-      key: String(t.id), sig: [t.state, t.spent_micros, t.budget_micros, t.waiting_for, t.goal], build: () => taskRow(t),
+      key: String(t.id), sig: [t.state, t.spent_micros, t.budget_micros, t.waiting_for, t.goal, t.needs, t.needed_by],
+      build: () => taskRow(t),
     })) : [{ key: "none", sig: [], build: () => el("li", { class: "muted" }, "还没有任务") }]);
 
     reconcile(actions, ended ? [] : [

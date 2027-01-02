@@ -103,13 +103,13 @@ export function button(label, action, { kind = "", busy = "", type = "button" } 
 }
 
 /** 二次确认。 */
-export function confirmBox(question, yes) {
+export function confirmBox(question, yes, kind = "danger") {
   return new Promise((resolve) => {
     const done = (ok) => { dialog.close(); dialog.remove(); resolve(ok); };
     const dialog = el("dialog", { oncancel: () => done(false) },
       el("p", {}, question),
       el("div", { class: "actions" },
-        el("button", { type: "button", class: "danger", onclick: () => done(true) }, yes),
+        el("button", { type: "button", class: kind, onclick: () => done(true) }, yes),
         el("button", { type: "button", onclick: () => done(false), autofocus: true }, "再想想")));
     document.body.append(dialog);
     dialog.showModal();
@@ -141,7 +141,7 @@ export function reconcile(container, items) {
     if (node !== after) container.insertBefore(node, after);
     previous = node;
   }
-  for (const node of old.values()) node.remove();
+  for (const node of old.values()) if (node.parentNode === container) node.remove();  // 搬到别处的留着
 }
 
 /** 定时执行 fn；返回的函数让它立刻再跑一次。 */
@@ -164,6 +164,19 @@ export function poll(fn, ms, signal) {
     }
   })();
   return () => { again = true; wake(); };
+}
+
+/** 依赖任务 id（直接或间接）、还没完成也没取消的任务编号：它停住它们也停住，取消它们一起取消。 */
+export function dependents(tasks, id) {
+  const by = new Map(tasks.map((t) => [t.id, t]));
+  const found = new Set();
+  const walk = (n) => {
+    for (const next of by.get(n)?.needed_by || []) {
+      if (!found.has(next)) walk((found.add(next), next));
+    }
+  };
+  walk(id);
+  return [...found].filter((n) => !["done", "cancelled"].includes(by.get(n)?.state)).sort((a, b) => a - b);
 }
 
 // ---- 前台回复的最小排版：标题、段落、列表、粗体、行内代码、代码块 ----

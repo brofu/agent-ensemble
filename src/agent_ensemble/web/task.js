@@ -1,7 +1,7 @@
 // 任务相关的部件：契约、决定卡片、交付和产物、任务详情页。
 import {
   ACTORS, OUTCOMES, PROFILES, REASONS, STATES, TIERS,
-  api, button, confirmBox, dollars, el, localize, money, poll, reconcile, size, time,
+  api, button, confirmBox, dependents, dollars, el, localize, money, poll, reconcile, size, time,
 } from "./ui.js";
 
 const TEXT_LIMIT = 200 * 1024;
@@ -18,6 +18,14 @@ export const badge = (task) => el("span", { class: `badge ${task.state}` }, stat
 
 export const waitingText = (task) =>
   task.waiting_for === "等前台答复提问" ? "前台正在处理提问" : localize(task.waiting_for);
+
+/** 前置和后续任务的链接；都没有则 null。 */
+export function links(task) {
+  const named = (title, ids) => ids?.length
+    ? [el("span", {}, `${title}：`, ids.map((id, n) => [n ? "、" : "", taskLink(id)]))] : [];
+  const parts = [...named("前置", task.needs?.map((n) => n.task_id)), ...named("后续", task.needed_by)];
+  return parts.length ? parts.flatMap((p, n) => n ? [" · ", p] : [p]) : null;
+}
 
 // ---- 契约 ----
 
@@ -90,7 +98,9 @@ function card(title, task, ...body) {
 
 function cancelButton(task, refresh) {
   return button("取消任务", async () => {
-    if (!await confirmBox(`取消任务 ${task.id}？取消后不能恢复。`, "取消任务")) return;
+    const also = dependents(await api("GET", "/v1/tasks"), task.id);
+    if (!await confirmBox(`取消任务 ${task.id}？取消后不能恢复。`
+      + (also.length ? `依赖它的任务 ${also.join("、")} 会一起取消。` : ""), "取消任务")) return;
     await api("POST", `/v1/tasks/${task.id}/cancel`, {});
     refresh();
   }, { kind: "danger" });
@@ -150,7 +160,7 @@ function approvalCard(task, questions, refresh, drafted) {
   const approve = button("批准", async () => {
     await api("POST", `/v1/tasks/${task.id}/approve`, { version });  // 只批准眼前这一版
     refresh();
-  }, { kind: "primary", busy: "正在试跑验收项，可能要几分钟，请不要关闭页面……" });
+  }, { kind: "primary approve", busy: "正在试跑验收项，可能要几分钟，请不要关闭页面……" });
   const noteKey = `note:${task.id}`;  // 上次只存下了一部分
   const note = drafted.get(noteKey);
   const fields = ready ? task.contract.acceptance.map((item, n) =>
@@ -236,7 +246,8 @@ function staleApproval(node, version, rebuild) {
   const shown = node.dataset.version;
   if (node.dataset.saving) return true;
   if (!shown) return false;
-  if (shown === String(version)) return Boolean(node.dataset.dirty);  // 有没保存的改动时不重建
+  // 有没保存的改动或没交的意见时不重建
+  if (shown === String(version)) return Boolean(node.dataset.dirty || node.querySelector(".edit textarea").value);
   node.rebuild = rebuild;
   for (const b of node.querySelectorAll("button.primary, .edit button")) {
     b.disabled = true;
@@ -383,7 +394,7 @@ function answerCard(task, question, refresh) {
       cancelButton(task, refresh)));
 }
 
-function reopenForm(task, refresh) {
+function reopenForm(task, refresh, ...more) {
   const exhausted = task.reason === "budget_exhausted";
   const budget = el("input", { type: "text", inputmode: "decimal",
     placeholder: exhausted ? "" : `不填则保持 ${money(task.budget_micros)}` });
@@ -394,13 +405,21 @@ function reopenForm(task, refresh) {
       if (budget.value.trim()) body.budget_micros = dollars(budget.value);
       await api("POST", `/v1/tasks/${task.id}/reopen`, body);
       refresh();
-    }, { kind: "primary" })),
+    }, { kind: "primary" }), more),
   ];
 }
 
 function exhaustedCard(task, refresh) {
   return card(`预算用完：${goalLine(task)}`, task,
-    el("p", {}, "这个任务把预算花完了。提高预算后重开，或者就让它停在这里。"), reopenForm(task, refresh));
+    el("p", {}, "这个任务把预算花完了。提高预算后重开，或者就让它停在这里。"),
+    reopenForm(task, refresh, cancelButton(task, refresh)));
+}
+
+/** 失败的任务后面有人等着：由人决定重开还是取消。 */
+function stalledCard(task, stalled, refresh) {
+  return card(`任务 ${task.id} 失败，任务 ${stalled.join("、")} 停住了`, task,
+    el("p", {}, goalLine(task), task.reason ? `。失败原因：${REASONS[task.reason] || task.reason}` : ""),
+    reopenForm(task, refresh, cancelButton(task, refresh)));
 }
 
 /**
@@ -408,7 +427,7 @@ function exhaustedCard(task, refresh) {
  * questions(task) 给出起草时的问题；drafted 记着本页起草得到的问题。
  * 归前台处理的提问只在任务详情页（detail）给答复框。
  */
-export function decision(task, questions, refresh, drafted, { detail = false } = {}) {
+export function decision(task, questions, refresh, drafted, { detail = false, stalled = [] } = {}) {
   const key = `decide-${task.id}`;
   if (task.state === "proposed") {
     const asked = drafted.get(`${task.id}:${task.contract_version}`) || questions(task);
@@ -433,6 +452,10 @@ export function decision(task, questions, refresh, drafted, { detail = false } =
   const question = task.questions.find((q) => q.answer === null);
   if (task.state === "waiting" && question && (detail || question.with === "human")) {
     return { key, sig: ["answer", question.id], build: () => answerCard(task, question, refresh) };
+  }
+  if (task.state === "failed" && task.profile !== "front" && stalled.length) {
+    return { key, sig: ["stalled", stalled, task.reason, task.budget_micros],
+      build: () => stalledCard(task, stalled, refresh) };
   }
   if (task.state === "failed" && task.reason === "budget_exhausted" && task.profile !== "front") {
     return { key, sig: ["budget", task.budget_micros], build: () => exhaustedCard(task, refresh) };
@@ -585,26 +608,30 @@ export function taskPage(root, id, signal) {
       const { messages } = await api("GET", `/v1/projects/${task.parent_id}/messages`, undefined, signal);
       questions = draftQuestions(messages, task);
     }
+    const stalled = task.state === "failed" && task.needed_by.length
+      ? dependents(await api("GET", "/v1/tasks", undefined, signal), task.id) : [];
     if (signal.aborted) return;
     if (!started) { main.replaceChildren(); started = true; }
     const back = task.parent_id ? `#/p/${task.parent_id}` : "#/";
     const front = task.profile === "front";
-    const pending = decision(task, () => questions, refresh, drafted, { detail: true });
+    const pending = decision(task, () => questions, refresh, drafted, { detail: true, stalled });
     const asked = task.state === "waiting" ? task.questions.find((q) => q.answer === null) : null;
     const ended = ["done", "cancelled", "failed"].includes(task.state);
     reconcile(main, [
-      section("head", [task.state, task.reason, task.spent_micros, task.budget_micros, task.waiting_for], null,
+      section("head", [task.state, task.reason, task.spent_micros, task.budget_micros, task.waiting_for,
+        task.needs, task.needed_by], null,
         () => el("a", { href: back }, task.parent_id ? "← 回到 project" : "← 回到列表"),
         () => el("h1", {}, `任务 ${task.id}`, " ", badge(task)),
         () => el("p", {}, `预算 ${money(task.budget_micros)}，已花 ${money(task.spent_micros)}`,
           task.waiting_for ? ` · 正在等：${waitingText(task)}` : ""),
+        () => links(task) && el("p", { class: "muted" }, links(task)),
         () => front ? el("p", {}, el("a", { href: `#/p/${task.id}` }, "打开对话")) : null),
       ...(asked?.with === "front" ? [section("front", [asked.id], null,
         () => el("p", { class: "muted" }, "前台正在处理提问。你也可以直接在下面答复，先到的算数。"))] : []),
       // 归属从前台换到人时卡片不重建，正在输入的答复不丢
       ...(pending ? [pending] : []),
       ...(task.state === "failed" && !front && pending === null
-        ? [section("reopen", [task.budget_micros, task.reason], "重开", () => reopenForm(task, refresh))] : []),
+        ? [section("reopen", [task.budget_micros, task.reason], "重开", () => reopenForm(task, refresh, cancelButton(task, refresh)))] : []),
       section("contract", [task.contract_version], "契约", () => contractView(task)),
       ...(task.questions.length ? [section("questions", task.questions, "提问和答复", () =>
         el("dl", {}, task.questions.map((q) => [el("dt", { class: "pre" }, q.question),

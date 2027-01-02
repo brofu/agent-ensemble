@@ -29,7 +29,7 @@ PREVIEW_S = 3600
 MAX_LISTED = 5000
 STATIC = Path(__file__).resolve().parent.parent / "web"
 ASSETS = {"app.js": "text/javascript", "ui.js": "text/javascript", "task.js": "text/javascript",
-          "dashboard.js": "text/javascript",
+          "dashboard.js": "text/javascript", "plan.js": "text/javascript",
           "login.js": "text/javascript", "style.css": "text/css"}
 # 不要求凭证的路由。其中非 GET 的请求仍要核对来源
 PUBLIC = {"/", "/login", "/static/{name}", "/preview/{token}/{path}"}

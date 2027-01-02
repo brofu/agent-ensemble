@@ -19,8 +19,10 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from agent_ensemble.kernel import dispatcher as dispatching
+from agent_ensemble.kernel.drafter import Drafter
 from agent_ensemble.kernel.kernel import Kernel
 from agent_ensemble.kernel.server import VERIFIER, make_app
+from agent_ensemble.kernel.states import Reason
 from agent_ensemble.memory import server as memory
 from agent_ensemble.sandbox import server as sandbox
 from fake_model import Model
@@ -442,5 +444,107 @@ def test_dashboard(tmp_path):
         finally:
             await service.close()
             kernel.store.close()
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
+def planned(k, goals):
+    """前台提出一份计划：goals 是 [(代号, 目标, 前置代号)]。返回 (project, {代号: 任务})。"""
+    root = k.create_chat("三线城市社区团购还有没有机会", 10 * USD)
+    said = k.message(root, "帮我调研一下")
+    front = k.start_run(root)
+    made = k.propose_plan(front, [{"key": key, "goal": goal, "profile": "research", "budget_micros": USD,
+                                   "needs": needs} for key, goal, needs in goals])
+    k.reply(front, "分成几步做，请看右边的计划。", said)
+    return root, made
+
+
+def standard(goal, *kinds, **extra):
+    items = {
+        "program": {"id": "t", "description": "每条结论都附来源链接", "command": "test -e report.md"},
+        "model": {"id": "m", "description": "理由分类有原话支撑", "rules": "每一类理由至少有两条原话。"},
+        "human": {"id": "h", "description": "结论对决策有用"}}
+    return {"goal": goal, "acceptance": [{**items[kind], "kind": kind} for kind in kinds], **extra}
+
+
+@pytest.fixture
+def manual(monkeypatch):
+    """Run 和起草都由测试自己做。"""
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(dispatching.Dispatcher, "_schedule", idle)
+    monkeypatch.setattr(Drafter, "_poll", lambda self: None)
+
+
+A = "梳理三线城市社区团购主要平台近两年的进入和退出"
+B = "整理团长和居民留下或离开的原因"
+C = "合并两份结果，写一页给决策者的结论和建议"
+
+
+def test_plan_card(tmp_path, manual):
+    async def main():
+        async with stack(tmp_path) as s:
+            k = s.kernel
+            root, made = planned(k, [("platforms", A, []), ("people", B, []),
+                                     ("advice", C, ["platforms", "people"])])
+            a, b, c = made.values()
+            k.set_contract(a, standard(A, "program", "human"))
+            k.set_contract(b, standard(B, "model", "human"))
+            final = standard(C, "program", "human", assumptions=["决策者指区域运营负责人", "只看公开资料"])
+
+            async def probe(contract, env, base=None, runs=None):
+                runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
+                return []
+
+            s.verifier.probe = probe
+
+            async def act(what):
+                if what == "fail_draft":
+                    k.draft_failed(c, 1, 0, "模型服务不可用")
+                elif what == "draft":
+                    k.set_contract(c, final)
+                elif what == "bump":
+                    k.set_contract(a, standard(A + "，补上 2026 年下半年", "program", "human"))
+                    s.proxy.replies = [reply({**final, "questions": ["结论主要给谁看？"]})]
+                else:
+                    k.fail_run(k.start_run(a), Reason.MODEL_REFUSED)
+
+            await s.browse("plan", act, TASK=root)
+            assert [k.task(i)["state"] for i in (a, b, c)] == ["cancelled", "ready", "cancelled"]
+
+    asyncio.run(asyncio.wait_for(main(), 120))
+
+
+def test_plan_with_an_empty_check_approves_nothing(tmp_path, manual):
+    async def main():
+        async with stack(tmp_path) as s:
+            k = s.kernel
+            root, made = planned(k, [("a", A, [])])
+            first = made["a"]
+            k.set_contract(first, standard(A, "program"))
+
+            async def act(what):
+                if what == "more":
+                    said = k.message(root, "再加两步")
+                    front = k.start_run(root)
+                    made.update(k.propose_plan(front, [
+                        {"key": key, "goal": goal, "profile": "research", "budget_micros": USD}
+                        for key, goal in (("b", B + PAYLOAD), ("c", C))]))
+                    k.reply(front, "加上了", said)
+                    for key, goal in (("b", B), ("c", C)):
+                        k.set_contract(made[key], standard(goal, "program"))
+                else:
+                    assert [k.task(i)["state"] for i in made.values()] == ["proposed"] * 3
+                    k.cancel(made["b"])
+                    k.cancel(made["c"])
+
+            async def probe(contract, env, base=None, runs=None):
+                runs.update({"t": []})
+                return ["t"] if contract["goal"] == B else []
+
+            s.verifier.probe = probe
+            await s.browse("vacuous", act, TASK=root)
+            assert k.task(first)["state"] == "proposed"
 
     asyncio.run(asyncio.wait_for(main(), 90))

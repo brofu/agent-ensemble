@@ -71,7 +71,8 @@ function fill(cell, sig, build) {
   cell.replaceChildren(...[build()].flat(Infinity).filter((n) => n !== null && n !== undefined && n !== ""));
 }
 
-const COLUMNS = ["任务", "状态", "进度", ...FIELDS.map(([, label]) => label), "花费 / 预算", "时间"];
+const COLUMNS = ["任务", "状态", "进度", ...FIELDS.map(([, label]) => label), "花费 / 预算", "时间", "前置"];
+const needed = (t) => t.needs.map((n) => n.task_id).join("、");
 const COLUMN_SORT = { 任务: "id", 状态: "state", 进度: "stage", "token 合计": "tokens", "花费 / 预算": "spent", 时间: "activity" };
 
 export function dashboardPage(root, id, view, signal) {
@@ -137,7 +138,7 @@ export function dashboardPage(root, id, view, signal) {
 
   function drawRow(tr, more, t) {
     const [task, status, prog, ...rest] = tr.children;
-    const [cost, when] = rest.slice(FIELDS.length);
+    const [cost, when, deps] = rest.slice(FIELDS.length);
     fill(task, [t.goal, t.profile, t.lead_model, t.worker_model, t.project], () => [
       el("a", { href: `#/t/${t.id}` }, `任务 ${t.id} · ${name(t)}`),
       el("div", { class: "muted" }, id ? "" : `${t.project} · `, `${PROFILES[t.profile]} · `,
@@ -165,6 +166,7 @@ export function dashboardPage(root, id, view, signal) {
       el("div", {}, t.started_at ? `开始 ${time(t.started_at)}` : "未开始"),
       t.elapsed_s === null ? null : el("div", { class: "muted" }, `用时 ${span(t.elapsed_s)}`),
       el("div", { class: "muted" }, `最近活动 ${time(t.activity_at)}`)]);
+    fill(deps, [needed(t)], () => needed(t) || "—");
     more.hidden = !(state.open.has(t.id) && t.usage);
     fill(more.firstChild, more.hidden ? null : t.usage, () => more.hidden ? [] : el("table", { class: "by-model" },
       el("thead", {}, el("tr", {}, ["型号", "请求", ...FIELDS.map(([, label]) => label)].map((h) => el("th", {}, h)))),
@@ -191,7 +193,7 @@ export function dashboardPage(root, id, view, signal) {
     fill(foot, [all, spent, shown.length], () => el("tr", {},
       el("td", { colspan: "3" }, `合计（${shown.length} 行）`),
       FIELDS.map(([key, label]) => el("td", { "data-label": label }, tokens(all, key))),
-      el("td", { "data-label": "花费" }, cash(spent)), el("td")));
+      el("td", { "data-label": "花费" }, cash(spent)), el("td"), el("td")));
     for (const [i, label] of COLUMNS.entries()) {
       heads[i].setAttribute("aria-sort", COLUMN_SORT[label] !== state.key ? "none"
         : state.down ? "descending" : "ascending");
@@ -201,7 +203,8 @@ export function dashboardPage(root, id, view, signal) {
   const card = (t) => el("li", {},
     el("a", { href: `#/t/${t.id}` }, `任务 ${t.id} · ${t.goal}`),
     el("span", { class: "meta" }, stateMark(t), ` ${PROFILES[t.profile]} · `, cash(t.spent_micros), " / ",
-      cash(t.budget_micros), t.waiting_for ? ` · ${localize(t.waiting_for)}` : ""));
+      cash(t.budget_micros), t.needs.length ? ` · 前置：${needed(t)}` : "",
+      t.waiting_for ? ` · ${localize(t.waiting_for)}` : ""));
 
   function drawBoard(shown) {
     const work = shown.filter((t) => t.profile !== "front");

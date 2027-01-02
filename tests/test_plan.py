@@ -126,6 +126,18 @@ def test_failure_blocks_and_cancel_cascades(k):
     assert k.task(made["d"])["state"] == State.CANCELLED
 
 
+def test_front_is_woken_once_when_the_whole_plan_is_drafted(k):
+    root, run_id = front(k)
+    made = k.propose_plan(run_id, [item("a"), item("b", ["a"])])
+    k.reply(run_id, "好", k.pending(root)[-1]["id"])
+    assert k.task(root)["state"] == State.WAITING
+    k.set_contract(made["a"], HUMAN, drafted_from=1, model="m", questions=[])
+    assert k.task(root)["state"] == State.WAITING  # b 还没起草
+    k.set_contract(made["b"], HUMAN, drafted_from=1, model="m", questions=[])
+    assert k.task(root)["state"] == State.READY
+    assert [m["data"]["kind"] for m in k.pending(root)] == ["drafted"] * 2
+
+
 def test_cancel_also_cancels_failed_dependents(k):
     _, run_id = front(k)
     made = k.propose_plan(run_id, [item("a"), item("b", ["a"]), item("c", ["b"])])

@@ -279,11 +279,11 @@ def test_child_progress_wakes_the_front(k):
         answer_all(k, k.start_run(root), root)
         assert state(k, root) == "waiting"
 
+    k.draft_failed(bad, 1, 0, "坏了")
+    woken("draft_failed", bad)
     version = k.set_contract(child, CHECKED, drafted_from=1, model="m", questions=["用什么？" + "长" * 3000])
     assert len(k.messages(root)[-1]["data"]["questions"][0]) < 2100
     woken("drafted")
-    k.draft_failed(bad, 1, 0, "坏了")
-    woken("draft_failed", bad)
     k.approve(child, version)
     child_run = k.start_run(child)
     before = notices(k, root)

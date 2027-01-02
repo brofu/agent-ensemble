@@ -69,7 +69,7 @@ def test_the_probed_environment_is_frozen_and_used(tmp_path, network, egress):
             await w.until(lambda: boxes(w, 1))
             (check,) = boxes(w, 1)
             assert environment(check) == (OLD, egress, RESOURCES)
-            assert w.sb.commands[-1][2] == env["timeout"]
+            await w.until(lambda: w.sb.commands[-1][2] == env["timeout"])  # 先有一条清位置的命令
             out = (await w.ens("status", f"T{task}"))[1]
             assert (WARNING in out) is network
 

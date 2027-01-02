@@ -186,7 +186,11 @@ class Kernel:
             extra = {"request": request} if request else {}
             version = self._save_contract(db, task, contract, Actor.MODEL, model=model, **extra)
             if questions is not None:
-                self._notify(db, task, "drafted", {"questions": [_clip(q) for q in questions]})
+                # 同批还有没起草过的就先不叫醒前台，都好了让它一次讲清
+                more = db.execute("SELECT 1 FROM tasks t WHERE parent_id = ? AND state = ? AND id != ? AND NOT EXISTS"
+                                  " (SELECT 1 FROM events WHERE task_id = t.id AND kind IN ('contract', 'draft_failed'))",
+                                  (task["parent_id"], State.PROPOSED, task_id)).fetchone()
+                self._notify(db, task, "drafted", {"questions": [_clip(q) for q in questions]}, wake=not more)
             return version
 
     def assign(self, task_id: int, version: int, items: dict[str, Any]) -> None:

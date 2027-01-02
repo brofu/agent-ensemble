@@ -50,7 +50,8 @@ class Config:
     harness_sandbox_url: str = "http://127.0.0.1:8701"
     harness_memory_url: str = "http://127.0.0.1:8702"
     harness_model_url: str = "http://127.0.0.1:4000"
-    max_runs: int = 4  # 同时干活的 Run，不含前台
+    max_runs: int = 4  # 同时干活的 Run，不含等答复的和前台
+    max_open: int = 12  # 连等答复的一起，最多开着这么多 Run（各占一组容器）
     max_fronts: int = 4  # 同时在回话的前台
     front_idle: float = 300  # 前台空闲这么久就释放容器
     front_answer_wait: float = 180  # 子任务的提问归前台处理这么久，之后归人
@@ -81,6 +82,7 @@ class Config:
             if url := env.get(f"ENS_HARNESS_{name.upper()}_URL"):
                 setattr(c, f"harness_{name}_url", url)
         c.max_runs = int(env.get("ENS_MAX_RUNS", c.max_runs))
+        c.max_open = int(env.get("ENS_MAX_OPEN", c.max_open))
         c.max_fronts = int(env.get("ENS_MAX_FRONTS", c.max_fronts))
         c.front_answer_wait = float(env.get("ENS_FRONT_ANSWER_WAIT", c.front_answer_wait))
         c.subscription = env.get("ENS_SUBSCRIPTION") == "1"
@@ -350,12 +352,12 @@ class Dispatcher:
                 limit = self.kernel.task(live.task_id)["timeout_s"]
                 if self._executed(live) > limit:
                     self._abort(live, Reason.TIMEOUT, f"执行超过 {limit} 秒")
-            elif run["task_state"] == State.WAITING:
+            else:  # 等答复，或已答复在等名额
                 since = [e["at"] for e in self.kernel.task(live.task_id)["events"]
                          if e["run_id"] == live.run_id and e["to_state"] == State.WAITING][-1]
                 expiring = live.expires_at and live.expires_at - time.time() < self.config.margin / 2
-                if _since(since) > self.config.wait_max or expiring:
-                    self._abort(live, Reason.TIMEOUT, "等待答复太久，释放容器")
+                if expiring or run["task_state"] == State.WAITING and _since(since) > self.config.wait_max:
+                    self._abort(live, Reason.TIMEOUT, "等待太久，释放容器")
             run = self.kernel.run(live.run_id)
         if run["ended_at"] and (not live.cleanup or live.cleanup.done()):
             live.cleanup = asyncio.create_task(self._cleanup(live))
@@ -450,12 +452,18 @@ class Dispatcher:
                    for live in self.lives.values())
 
     def _full(self, front: bool) -> bool:
-        """名额分开算：干活的 Run 含等答复的；前台只算正在回话的。"""
+        """开新 Run 的名额满了没有。前台和干活的分开算，都不算等人的；已答复待恢复的先占着名额。"""
         runs = self.kernel.open_runs()
         if front:
             return sum(r["task_profile"] == FRONT and r["task_state"] == State.RUNNING
                        for r in runs) >= self.config.max_fronts
-        return sum(r["task_profile"] != FRONT for r in runs) >= self.config.max_runs
+        states = [r["task_state"] for r in runs if r["task_profile"] != FRONT]
+        return (len(states) - states.count(State.WAITING) >= self.config.max_runs
+                or len(states) >= self.config.max_open)
+
+    def _can_resume(self) -> bool:
+        return sum(r["task_profile"] != FRONT and r["task_state"] == State.RUNNING
+                   for r in self.kernel.open_runs()) < self.config.max_runs
 
     def _executed(self, live: Live) -> float:
         """按事件算出的执行时长，等待答复不计。"""
@@ -629,11 +637,11 @@ class Dispatcher:
         if state != State.READY:
             return ""
         limit = (f"等空闲名额（同时最多 {self.config.max_fronts} 个前台）" if front
-                 else f"等空闲名额（同时最多 {self.config.max_runs} 个 Run）")
+                 else f"等空闲名额（同时最多执行 {self.config.max_runs} 个，连等答复的最多 {self.config.max_open} 个）")
         if any(run["task_id"] == task["id"] for run in self.kernel.open_runs()):
             if front:
                 return limit if self._full(front) else "等待恢复"
-            return "已答复，等待恢复"
+            return "已答复，等待恢复" if self._can_resume() else f"已答复，{limit}"
         if remaining := self.backoff(task):
             return f"上次失败，约 {remaining:.0f} 秒后重试"
         if any(live.task_id == task["id"] for live in self.lives.values()) or task["id"] in self.stale:
@@ -672,6 +680,8 @@ class Dispatcher:
                     live = self.lives[run_id]
                     if front and (self._full(front)
                                   or live.cap is not None and live.cap > self.kernel.cap(task["id"])):
+                        continue
+                    if not front and not self._can_resume():
                         continue
                     self.kernel.start_run(task["id"])  # 已答复、Run 还在，直接恢复
                 else:

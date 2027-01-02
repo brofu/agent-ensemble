@@ -554,7 +554,7 @@ def test_slots_are_counted_separately(tmp_path):
             w.say(b)
             await asyncio.sleep(0.15)
             assert w.task(b)["state"] == State.READY and w.task(queued)["state"] == State.READY
-            assert "1 个前台" in w.d.waiting_for(w.task(b)) and "1 个 Run" in w.d.waiting_for(w.task(queued))
+            assert "1 个前台" in w.d.waiting_for(w.task(b)) and "最多执行 1 个" in w.d.waiting_for(w.task(queued))
             await say_reply(h)  # a 进入等待，不再占名额
             await w.state(b, State.RUNNING)
             w.say(a)

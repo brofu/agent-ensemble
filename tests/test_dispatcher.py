@@ -635,7 +635,7 @@ def test_cancel_or_timeout_during_submit(tmp_path, interrupt):
     run(main())
 
 
-def test_ask_resumes_the_same_run_and_counts_against_the_limit(tmp_path):
+def test_ask_resumes_the_same_run_and_frees_its_slot(tmp_path):
     async def main():
         async with world(tmp_path, max_runs=1) as w:
             got = []
@@ -649,16 +649,15 @@ def test_ask_resumes_the_same_run_and_counts_against_the_limit(tmp_path):
             w.sb.script = script
             first, second = w.new(timeout_s=1), w.new()
             await w.state(first, State.WAITING)
+            await w.state(second, State.ACCEPTING)  # 等答复的不占名额
             await asyncio.sleep(1.2)  # 等待不计入时长
             assert w.task(first)["state"] == State.WAITING and w.sb.boxes and w.sb.harnesses
-            assert w.task(second)["state"] == State.READY and len(w.sb.packets) == 1
             listed = await w.human("GET", "/v1/tasks")
-            assert listed[0]["waiting_for"] == "等你答复提问" and "名额" in listed[1]["waiting_for"]
+            assert listed[0]["waiting_for"] == "等你答复提问"
 
             await w.human("POST", f"/v1/tasks/{first}/answer", json={"text": "逗号"})
-            await w.state(second, State.ACCEPTING)
+            await w.state(first, State.ACCEPTING)
             assert got == [("逗号", "running")]
-            assert w.task(first)["state"] == State.ACCEPTING
             assert w.task(first)["attempts_used"] == 1 and len(w.task(first)["runs"]) == 1
             await w.until(w.clean)
 
@@ -784,6 +783,49 @@ def test_cancel_during_startup(tmp_path, operation):
             await w.until(w.clean)
             await asyncio.sleep(0.1)
             assert w.clean() and w.task(task)["state"] == State.CANCELLED
+
+    run(main())
+
+
+def test_answered_run_waits_for_a_slot_but_goes_first(tmp_path):
+    async def main():
+        async with world(tmp_path, max_runs=1) as w:
+            async def script(h):
+                if len(w.sb.packets) == 1:
+                    await h.answer(await h.ask())
+                return await idle_script(h)
+
+            w.sb.script = script
+            asker, busy = w.new(), w.new()
+            await w.state(asker, State.WAITING)
+            await w.state(busy, State.RUNNING)
+            queued = w.new()
+            await w.human("POST", f"/v1/tasks/{asker}/answer", json={"text": "逗号"})
+            await asyncio.sleep(0.2)
+            assert [w.task(t)["state"] for t in (asker, busy, queued)] == ["ready", "running", "ready"]
+            assert "已答复，等空闲名额" in w.d.waiting_for(w.task(asker))
+            w.kernel.cancel(busy)
+            await w.state(asker, State.RUNNING)
+            await asyncio.sleep(0.2)
+            assert w.task(queued)["state"] == State.READY and len(w.task(asker)["runs"]) == 1
+
+    run(main())
+
+
+def test_waiting_runs_have_their_own_limit(tmp_path):
+    async def main():
+        async with world(tmp_path, max_runs=1, max_open=2) as w:
+            async def script(h):
+                await h.answer(await h.ask())
+
+            w.sb.script = script
+            tasks = [w.new() for _ in range(3)]
+            await w.state(tasks[1], State.WAITING)
+            await asyncio.sleep(0.2)
+            assert [w.task(t)["state"] for t in tasks] == ["waiting", "waiting", "ready"]
+            assert "最多 2 个" in w.d.waiting_for(w.task(tasks[2]))
+            w.kernel.cancel(tasks[0])
+            await w.state(tasks[2], State.WAITING)
 
     run(main())
 

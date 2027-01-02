@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from .sandbox.archive import MAX_STEPS, _parts, _stays_inside, clean_archive
@@ -163,16 +163,20 @@ def check(data: bytes) -> tuple[bytes, int, int, set[str]]:
     return archive.data, len(members), sum(m.size for m in members), {m.name for m in members}
 
 
+def _parents(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
 def strip(path: Path, original: bytes) -> None:
     """从交付归档里去掉 .git、安装目录和缓存。原项目里本来就有的保留。"""
     with tarfile.open(fileobj=io.BytesIO(original), mode="r:") as tar:
         known = {""}
         for member in tar:
-            parts = member.name.split("/")
-            known.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+            known.update([*_parents(member.name), member.name])
 
-    def keep(name: str) -> bool:
-        parts = _parts(name)
+    def keep(member: tarfile.TarInfo) -> bool:
+        parts = _parts(member.name)
         if parts is None or ".git" in (p.lower() for p in parts):
             return False
         for i, part in enumerate(parts):
@@ -181,13 +185,18 @@ def strip(path: Path, original: bytes) -> None:
                 return False
         return True
 
+    _filter(path, keep)
+
+
+def _filter(path: Path, keep: Callable[[tarfile.TarInfo], bool]) -> None:
+    """按 keep 重写归档。"""
     out = path.with_suffix(".stripped")
     with tarfile.open(path, "r:") as source, tarfile.open(out, "w:", format=tarfile.PAX_FORMAT) as target:
         for member in source:
-            if not keep(member.name):
+            if not keep(member):
                 continue
             body = None
-            if member.islnk() and not keep(member.linkname):  # 指向的文件去掉了，内容写进这里
+            if member.islnk() and not keep(source.getmember(member.linkname)):  # 指向的文件去掉了，内容写进这里
                 real = source.getmember(member.linkname)
                 body = source.extractfile(real)
                 member.type, member.size, member.linkname = tarfile.REGTYPE, real.size, ""
@@ -196,6 +205,47 @@ def strip(path: Path, original: bytes) -> None:
                 body = source.extractfile(member)
             target.addfile(member, body)
     out.replace(path)
+
+
+# ---- 给执行者的检查文件副本 ----
+
+
+def placeable(paths: Iterable[str], original: bytes | None) -> tuple[list[str], set[str]]:
+    """哪些检查文件放进 /workspace 不会动到项目原有的东西；第二个返回值是会因此新建的目录。"""
+    known: set[str] = set()
+    files: set[str] = set()  # 不是目录的
+    if original is not None:
+        with tarfile.open(fileobj=io.BytesIO(original), mode="r:") as tar:
+            for member in tar:
+                known.update([*_parents(member.name), member.name])
+                if not member.isdir():
+                    files.add(member.name)
+    chosen = [p for p in paths if p not in known and files.isdisjoint(_parents(p))]
+    return chosen, {d for p in chosen for d in _parents(p)} - known
+
+
+def drop_copies(path: Path, base: str, copies: dict[str, bytes], made: set[str]) -> None:
+    """从目录产物里去掉没改过的检查文件副本，以及因放它们才有、现在空了的目录。
+
+    base 是产物相对 /workspace 的目录。
+    """
+    dropped: set[str] = set()
+    empty: set[str] = set()
+    with tarfile.open(path, "r:") as tar:
+        members = tar.getmembers()
+        for m in members:
+            expected = copies.get(posixpath.join(base, m.name))
+            if expected is None or not (m.isreg() or m.islnk()):
+                continue
+            real = tar.getmember(m.linkname) if m.islnk() else m
+            if real.size == len(expected) and tar.extractfile(real).read() == expected:
+                dropped.add(m.name)
+        used = {d for m in members if m.name not in dropped
+                and not (m.isdir() and posixpath.join(base, m.name) in made) for d in _parents(m.name)}
+        empty = {m.name for m in members
+                 if m.isdir() and m.name not in used and posixpath.join(base, m.name) in made}
+    if dropped or empty:
+        _filter(path, lambda m: m.name not in dropped | empty)
 
 
 def entries(data: bytes) -> tuple[Entries, list[str]]:

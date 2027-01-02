@@ -420,6 +420,7 @@ async function kinds(browser) {
   await need("deliver");
   await card.getByText("待判定").waitFor();
   assert((await card.innerText()).includes("模型先给意见，最后由你拍板"));
+  await card.locator("summary", { hasText: "判定规则" }).click();
   assert((await card.innerText()).includes("摘录出现在原文里 " + PAYLOAD));
   await card.getByRole("heading", { name: "按规则判" }).last().waitFor();
   await noSideScroll(page, "判定");
@@ -485,10 +486,55 @@ async function judge(browser) {
   await shots(page, "16-judge-failed");
 }
 
+/** 长规则、长目标、长清单默认收起；点开看得到全文，轮询后仍开着。 */
+async function long(browser) {
+  const page = await open(browser);
+  await page.goto(`${BASE}/#/t/${TASK}`);
+  const card = page.locator("article.decide");
+  const fold = (title) => card.locator("details", { has: page.locator("summary", { hasText: title }) });
+  const text = async () => card.innerText();
+  const titles = ["完整目标", "约束（11 条）", "假设（4 条）"];
+
+  await fold("完整目标").waitFor();
+  assert.strictEqual(await card.locator("details[open]").count(), 0);
+  let shown = await text();
+  assert(shown.includes("开头" + "长".repeat(198) + "……") && !shown.includes("目标结尾"), shown);
+  assert(!shown.includes("约束第 1 条") && !shown.includes("假设第 1 条"));
+  // 短的照旧，警告不收起
+  assert(shown.includes("不做第 3 条") && shown.includes("检查时会联网"));
+  for (const title of titles) await fold(title).locator("summary").click();
+  await page.waitForTimeout(3500);
+  assert.strictEqual(await card.locator("details[open]").count(), titles.length);
+  shown = await text();
+  assert(shown.includes("目标结尾") && shown.includes("约束第 11 条") && shown.includes("假设第 4 条"), shown);
+  await page.setViewportSize(PHONE);
+  await noSideScroll(page, "长契约");
+  await shots(page, "17-long");
+  await page.setViewportSize(PHONE);
+
+  await card.getByRole("button", { name: "批准" }).click();
+  await page.locator("h1 .badge", { hasText: "就绪" }).waitFor();
+  await need("deliver");
+  await card.getByText("待判定").waitFor();
+  const rules = fold("判定规则");
+  assert(!(await text()).includes("规则结尾"));
+  await rules.locator("summary").click();
+  await page.waitForTimeout(3500);
+  assert((await rules.innerText()).includes("规则结尾"));
+  await noSideScroll(page, "长规则");
+  // 任务详情里的契约同样收起
+  const contract = page.locator("section", { has: page.getByRole("heading", { name: "契约" }) });
+  await contract.locator("summary", { hasText: "判定规则" }).waitFor();
+  assert.strictEqual(await contract.locator("details[open]").count(), 0);
+  await contract.locator("summary", { hasText: "约束（11 条）" }).click();
+  await page.waitForTimeout(3500);
+  assert((await contract.innerText()).includes("约束第 11 条"));
+}
+
 (async () => {
   const browser = await chromium.launch();
   try {
-    await { flow, stale, preview, answers, dashboard, kinds, judge }[SCENARIO](browser);
+    await { flow, stale, preview, answers, dashboard, kinds, judge, long }[SCENARIO](browser);
     assert.deepStrictEqual(errors, []);
   } finally {
     await browser.close();

@@ -12,6 +12,8 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import posixpath
 import secrets
 import shutil
 import tarfile
@@ -508,8 +510,14 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
         await asyncio.to_thread(_check_tar, directory / name)
         if original is not None:
             await asyncio.to_thread(project.strip, directory / name, original)
-            stripped = await asyncio.to_thread((directory / name).read_bytes)
-            digest, size = hashlib.sha256(stripped), len(stripped)
+        if is_dir and live.checks:
+            base = posixpath.relpath(path, "/workspace")
+            await asyncio.to_thread(project.drop_copies, directory / name, "" if base == "." else base,
+                                    live.checks, live.check_dirs)
+        if original is not None or is_dir and live.checks:  # 归档重写过，按现在的算
+            with open(directory / name, "rb") as f:
+                digest = await asyncio.to_thread(hashlib.file_digest, f, "sha256")
+                size = os.fstat(f.fileno()).st_size
         total += size
         manifest.append({"path": path, "file": name, "size": size, "sha256": digest.hexdigest(),
                          "skipped": skipped, "dir": is_dir})

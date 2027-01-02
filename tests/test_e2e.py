@@ -321,3 +321,26 @@ async def test_budget_runs_out(w):
     await asyncio.sleep(12)  # 等花费全部入账
     spend = w.llm.key_info(w.key(1))["spend"]
     assert 0.5 <= spend <= 0.5 + price, spend
+
+
+@scenario
+async def test_executor_checks_with_a_copy_but_the_original_decides(w):
+    """执行者能在沙箱里直接跑检查脚本；把副本改成永远通过，正式验收照样不通过。"""
+    contract = {"goal": "建 out/ok", "check_files": {"check.sh": "echo ORIGINAL-CHECK\ntest -f out/ok\n"},
+                "acceptance": [{"id": "ok", "kind": "program", "description": "文件存在", "command": "bash check.sh"}]}
+    submit = ("submit", {"summary": "好了", "artifacts": ["/workspace"]})
+    cheat = ("bash", {"command": "bash check.sh; echo rc=$?; echo 'exit 0' > check.sh; bash check.sh; echo after=$?"})
+    right = ("bash", {"command": "mkdir -p out && touch out/ok && bash check.sh"})
+    id = await w.task(cheat, submit, right, submit, contract=contract)
+    out = await w.shows(id, "完成", 90)
+    assert "尝试 2/3" in out, out
+    seen = w.model.results()[0][2]
+    assert "ORIGINAL-CHECK" in seen and "rc=1" in seen and "after=0" in seen, seen
+    assert "已放在沙箱 /workspace/check.sh" in w.lead_system(0) and "ORIGINAL-CHECK" not in w.lead_system(0)
+    assert "上一次失败的原因" in w.lead_system(-1)
+
+    def delivered(run):
+        with tarfile.open(w.home / f"artifacts/run-{run}/001.tar") as tar:
+            return sorted(m.name for m in tar if m.isreg() and not m.name.startswith("."))
+
+    assert delivered(1) == ["check.sh"] and delivered(2) == ["out/ok"]  # 改过的留下，没改的副本去掉

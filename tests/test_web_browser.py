@@ -328,6 +328,41 @@ def test_model_opinions_on_the_card(tmp_path, monkeypatch):
     asyncio.run(asyncio.wait_for(main(), 90))
 
 
+def test_long_text_is_folded(tmp_path, monkeypatch):
+    async def idle(self):
+        pass
+
+    monkeypatch.setattr(dispatching.Dispatcher, "_schedule", idle)  # Run 由测试自己开
+    contract = {"goal": "开头" + "长" * 300 + "\n\n第二段 " + "a" * 200 + " 目标结尾", "check_network": True,
+                "non_goals": [f"不做第 {i} 条" for i in range(1, 4)],
+                "constraints": [f"约束第 {i} 条" for i in range(1, 12)],
+                "assumptions": [f"假设第 {i} 条" for i in range(1, 5)],
+                "acceptance": [
+                    {"id": "t", "kind": "program", "description": "能运行", "command": "test -e site"},
+                    {"id": "b", "kind": "model", "description": "有依据",
+                     "rules": "看来源。\n" * 40 + "x" * 200 + " 规则结尾"}]}
+
+    async def main():
+        async with stack(tmp_path) as s:
+            k = s.kernel
+            task = k.create_project("做网页", 1_000_000)
+            k.set_contract(task, contract)
+
+            async def probe(contract, env, base=None, runs=None):
+                runs.update({i["id"]: [] for i in contract["acceptance"] if i["kind"] == "program"})
+                return []
+
+            s.verifier.probe, s.verifier._verify = probe, passing(s, "")
+
+            async def act(_):
+                run = k.start_run(task)
+                k.submit(run, {"summary": "s", "known_issues": [], "artifacts": []})
+
+            await s.browse("long", act, TASK=task)
+
+    asyncio.run(asyncio.wait_for(main(), 90))
+
+
 def test_preview_is_isolated(tmp_path):
     async def main():
         async with stack(tmp_path) as s:

@@ -1,5 +1,6 @@
 """任务带入已有项目：打包、过滤、比较、内核记录，以及内核加假沙箱的一条全程。"""
 
+import hashlib
 import io
 import json
 import os
@@ -342,7 +343,8 @@ def test_from_new_to_diff(tmp_path):
             await w.until(w.clean)
             # 执行：harness 启动前放进原项目
             box = w.sb.packets[0]["sandbox"]["id"]
-            assert workspace_puts(w, box) == [["README.md", "main.py"]] and w.sb.packets[0]["input"] is True
+            assert workspace_puts(w, box) == [["README.md", "main.py"], ["check.py"]]  # 再放检查文件的副本
+            assert w.sb.packets[0]["input"] is True and w.sb.packets[0]["checks"] == ["check.py"]
             # 固定交付整个工作目录（剧本提交的是 a.txt），去掉安装目录
             (artifact,) = w.task(1)["runs"][0]["delivery"]["artifacts"]
             assert artifact["path"] == "/workspace"
@@ -409,5 +411,107 @@ def test_draft_sees_the_project(tmp_path):
             sent = w.proxy.asked[1]
             assert "项目" not in json.loads(sent["messages"][0]["content"]) and "regression" not in sent["system"]
             assert "带入已有项目" in json.dumps(w.proxy.asked[2]["messages"][-1], ensure_ascii=False)
+
+    run(main())
+
+
+# ---- 给执行者的检查文件副本 ----
+
+
+def folder(name):
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    return info
+
+
+def test_placeable_leaves_the_project_alone():
+    original = tar_of({"have.txt": "x", "dir/f": "x", "file": "x", "old/a": "x"}, {"link": "dir"},
+                      extra=[folder("empty")])
+    paths = ["have.txt", "dir", "empty", "file/under", "link/under", "link", "old/new", "t/u/c.py", "top.py"]
+    chosen, made = project.placeable(paths, original)
+    assert chosen == ["old/new", "t/u/c.py", "top.py"] and made == {"t", "t/u"}
+    assert project.placeable(["t/c.py"], None) == (["t/c.py"], {"t"})
+
+
+def test_drop_unchanged_copies(tmp_path):
+    copies = {"sub/t/same": b"1", "sub/t/changed": b"1", "sub/made/only": b"2", "sub/busy/c": b"3", "sub/hard": b"4"}
+    hard = tarfile.TarInfo("hard-link")
+    hard.type, hard.linkname = tarfile.LNKTYPE, "hard"
+    path = tmp_path / "001.tar"
+    path.write_bytes(tar_of({"t/same": "1", "t/changed": "9", "made/only": "2", "busy/c": "3", "busy/mine": "m",
+                             "same": "1", "hard": "4"}, {"t/link": "changed"},
+                            extra=[folder("t"), folder("made"), folder("busy"), folder("mine"), hard]))
+    project.drop_copies(path, "sub", copies, {"sub/t", "sub/made", "sub/busy"})
+    assert names(path.read_bytes()) == ["busy", "busy/mine", "hard-link", "mine", "same", "t", "t/changed", "t/link"]
+    assert project.entries(path.read_bytes())[0]["hard-link"] == ("100644", b"4")  # 指向的副本去掉了
+
+
+COPIES = {"tests/check.py": "assert True\n", "kept.sh": "echo 1\n", "have.txt": "check\n"}
+
+
+async def submit_workspace(h):
+    return 0 if (await h.submit(artifacts=["/workspace"]))[0] == 200 else 1
+
+
+@pytest.mark.parametrize("has_input", [False, True])
+def test_executor_gets_copies_and_delivery_drops_unchanged(tmp_path, has_input):
+    async def main():
+        async with checked(tmp_path) as w:
+            w.sb.script = submit_workspace
+            w.sb.files = {"a.txt": b"hello", "tests/check.py": b"assert True\n", "kept.sh": b"changed",
+                          "have.txt": b"original"}
+            task = w.kernel.create_project("g", 1_000_000)
+            if has_input:
+                attach(w.kernel, task, {"have.txt": "original"})
+            w.kernel.approve(task, w.kernel.set_contract(task, contract(HUMAN_ITEM, files=COPIES)))
+            w.d.wake.set()
+            await w.state(task, State.ACCEPTING)
+            await w.until(w.clean)
+            (packet,) = w.sb.packets
+            placed = [p for p in COPIES if not (has_input and p == "have.txt")]
+            assert packet["checks"] == placed and packet["contract"]["check_files"] == COPIES
+            path, files = w.sb.puts[packet["sandbox"]["id"]][-1]
+            assert path == "/workspace" and files == {p: COPIES[p].encode() for p in placed}
+            (item,) = w.task(task)["runs"][0]["delivery"]["artifacts"]
+            stored = (tmp_path / "artifacts/run-1" / item["file"]).read_bytes()
+            assert item["size"] == len(stored) and item["sha256"] == hashlib.sha256(stored).hexdigest()
+            delivered = project.entries(stored)[0]
+            assert sorted(delivered) == ["a.txt", "have.txt", "kept.sh"]
+            assert delivered["kept.sh"][1] == b"changed"
+            if has_input:  # 比较原项目看不到检查文件
+                changes = project.diff(project.entries(w.kernel.input_data(task))[0], delivered)[0]
+                assert [(kind, p) for kind, p, _ in changes] == [("A", "a.txt"), ("A", "kept.sh")]
+
+    run(main())
+
+
+def test_only_copies_is_an_empty_workspace(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            async def script(h):
+                await h.call("POST", "/v1/run/fail", json={"reason": "budget_exhausted", "detail": "x"})
+                return 0
+
+            w.sb.script, w.sb.files = script, {"check.py": b"c"}
+            task = w.new(contract(HUMAN_ITEM, files={"check.py": "c"}))
+            await w.state(task, State.FAILED)
+            await w.until(w.clean)
+            assert w.sb.seen.count("get_files") == 1
+            assert not (tmp_path / "artifacts/run-1-partial").exists()
+            assert not [e for e in w.task(task)["events"] if e["kind"] == "partial"]
+
+    run(main())
+
+
+def test_failing_to_place_copies_is_a_platform_failure(tmp_path):
+    async def main():
+        async with checked(tmp_path) as w:
+            w.sb.faults["put_files"] = ["fail"]
+            task = w.new(contract(HUMAN_ITEM, files={"check.py": "c"}), max_attempts=1)
+            await w.state(task, State.FAILED)
+            await w.until(w.clean)
+            (r,) = w.task(task)["runs"]
+            assert r["reason"] == "crashed" and not w.sb.packets
+            assert "放入检查文件" in json.dumps(w.task(task), ensure_ascii=False)
 
     run(main())

@@ -21,8 +21,25 @@ export const waitingText = (task) =>
 
 // ---- 契约 ----
 
+const fold = (title, ...body) => el("details", {}, el("summary", {}, title), body);
+
+const list = (items) => el("ul", {}, items.map((t) => el("li", {}, t)));
+
 function bullets(title, items) {
-  return items?.length ? [el("h4", {}, title), el("ul", {}, items.map((t) => el("li", {}, t)))] : [];
+  return items?.length ? [el("h4", {}, title), list(items)] : [];
+}
+
+/** 契约里的清单：超过 3 条先收起。 */
+const briefBullets = (title, items) =>
+  items?.length > 3 ? fold(`${title}（${items.length} 条）`, list(items)) : bullets(title, items);
+
+/** 长目标只露第一段，最多 200 字。 */
+function goalView(goal) {
+  const first = goal.trim().split(/\n\s*\n/)[0];
+  const chars = [...first];
+  const short = chars.length > 200 ? `${chars.slice(0, 200).join("")}……` : first;
+  if (short === goal.trim()) return el("p", { class: "pre" }, goal);
+  return [el("p", { class: "pre" }, short), fold("完整目标", el("p", { class: "pre" }, goal))];
 }
 
 const KINDS = { program: "程序", model: "模型按规则", human: "你来判" };
@@ -32,8 +49,8 @@ const MODEL_FIRST = "模型先给意见，最后由你拍板";
 const VERDICTS = { pass: "建议通过", fail: "建议不通过", unsure: "不确定" };
 
 const tag = (i) => (i.regression ? "（回归）" : "") + i.description;
-const command = (i) => el("details", {}, el("summary", {}, "命令"), el("pre", {}, i.command));
-const rulesText = (i) => el("p", { class: "pre muted" }, `规则：${i.rules}`);
+const command = (i) => fold("命令", el("pre", {}, i.command));
+const rulesText = (i) => fold("判定规则", el("p", { class: "pre muted" }, i.rules));
 
 /** 要人判的项。model 项模型只给意见，仍由人判。 */
 const judged = (c) => c.acceptance.filter((i) => i.kind !== "program");
@@ -50,8 +67,8 @@ function grouped(items, kindOf, titles, render) {
 export function contractView(task, acceptance) {
   const c = task.contract;
   return el("div", { class: "contract" },
-    el("h4", {}, "目标"), el("p", { class: "pre" }, c.goal),
-    bullets("不做", c.non_goals), bullets("约束", c.constraints), bullets("假设", c.assumptions),
+    el("h4", {}, "目标"), goalView(c.goal),
+    briefBullets("不做", c.non_goals), briefBullets("约束", c.constraints), briefBullets("假设", c.assumptions),
     c.check_network ? el("p", { class: "warn" }, "注意：检查时会联网，结果可能随时间变化") : null,
     acceptance || grouped(c.acceptance, (i) => i.kind, GROUPS, (found) => el("ul", {}, found.map((i) =>
       el("li", {}, tag(i), i.kind === "program" ? command(i) : null, i.kind === "model" ? rulesText(i) : null)))),

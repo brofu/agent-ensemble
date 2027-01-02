@@ -23,6 +23,8 @@ from typing import Any
 
 import aiohttp
 
+from .. import project
+from ..verifier.checks import _tar
 from .artifacts import Artifacts
 from .kernel import Conflict, Kernel
 from .profiles import FRONT, PROFILES, TIERS
@@ -102,6 +104,8 @@ class Live:
     model_key: str = ""
     submitting: bool = False
     collected: bool = False  # 未完成的产物已经尝试取过
+    checks: dict[str, bytes] = field(default_factory=dict)  # 放进沙箱的检查文件副本
+    check_dirs: set[str] = field(default_factory=set)  # 因放它们才有的目录
     doomed: str = ""  # 启动失败的原因，记下来直到 Run 结束
     start: asyncio.Task | None = None
     cleanup: asyncio.Task | None = None
@@ -734,10 +738,19 @@ class Dispatcher:
                 if not self._alive(live):
                     return
                 step = "放入项目"
-                if self.kernel.input(task["id"]):
-                    await self._put_input(live, self.kernel.input_data(task["id"]))
+                original = self.kernel.input_data(task["id"])
+                if original is not None:
+                    await self._put_workspace(live, original)
                     if not self._alive(live):
                         return
+                step = "放入检查文件"
+                if files := task["contract"].get("check_files"):
+                    chosen, live.check_dirs = await asyncio.to_thread(project.placeable, files, original)
+                    live.checks = {path: files[path].encode() for path in chosen}
+                    if chosen:
+                        await self._put_workspace(live, _tar({path: files[path] for path in chosen}))
+                        if not self._alive(live):
+                            return
             step = "登记会话凭证"
             front = task["profile"] == FRONT
             # 前台接着原来的对话，要能读同一任务以前的 Run；别的任务从头重来
@@ -773,6 +786,7 @@ class Dispatcher:
                                                    f"ens:{self.kernel.instance}:{task['id']}"))
             else:
                 packet |= {"history": history, "input": self.kernel.input(task["id"]) is not None,
+                           "checks": list(live.checks),
                            "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
                                        "token": live.sandbox_token}}
             started = await self.call(
@@ -787,7 +801,7 @@ class Dispatcher:
         finally:
             self.wake.set()
 
-    async def _put_input(self, live: Live, data: bytes) -> None:
+    async def _put_workspace(self, live: Live, data: bytes) -> None:
         url = f"{self.config.sandbox_url.rstrip('/')}/v1/sandboxes/{live.sandbox_id}/files"
         try:
             async with self.session.put(

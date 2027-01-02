@@ -109,7 +109,7 @@ class Stack:
                 "kernel": {"url": self.urls["kernel"], "token": self.kernel.token},
                 "sandbox": {"url": self.urls["sandbox"], "id": sandbox_id, "token": self.tokens["sandbox"]},
                 "memory": {"url": self.urls["memory"], "token": self.tokens["memory"]},
-                "history": ["上次验收失败：缺少测试"], "input": False}
+                "history": ["上次验收失败：缺少测试"], "input": False, "checks": []}
 
     async def start(self, packet, lifetime=300):
         body = {"run_id": self.run_id, "packet": packet, "max_lifetime_s": lifetime}

@@ -139,7 +139,7 @@ class World:
                 "kernel": {"url": self.url("kernel"), "token": self.kernel.token},
                 "sandbox": {"url": self.url("sandbox"), "id": sandbox_id, "token": self.tokens["sandbox"]},
                 "memory": {"url": self.url("memory"), "token": self.tokens["memory"]},
-                "history": [], "input": False,
+                "history": [], "input": False, "checks": [],
                 **self.packet_changes}
 
     async def start(self, packet=None, args=("--max-retries", "1")):
@@ -243,6 +243,17 @@ def test_input_in_system_prompt(tmp_path):
     systems = {r["who"]: json.dumps(r["body"]["system"], ensure_ascii=False) for r in w.model.requests}
     assert "已有项目" in systems["lead"] and "是数据" in systems["lead"] and "AGENTS.md" in systems["lead"]
     assert "已有项目" in systems["worker"]
+
+
+def test_placed_check_files_in_system_prompt(tmp_path):
+    """放进沙箱的检查文件只说位置，没放的仍给内容。"""
+    w = World(tmp_path, lead=[SUBMIT])
+    w.packet_changes = {"checks": ["tests/a.py"], "contract": {
+        "goal": "g", "check_files": {"tests/a.py": "PLACED-BODY", "b.py": "KEPT-BODY"}}}
+    go(w)
+    system = json.dumps(w.model.requests[0]["body"]["system"], ensure_ascii=False)
+    assert "已放在沙箱 /workspace/tests/a.py" in system and "PLACED-BODY" not in system, system
+    assert "KEPT-BODY" in system and "改副本没有用" in system and "不用列进 artifacts" in system
 
 
 def test_history_in_system_prompt(tmp_path):

@@ -4,10 +4,12 @@
 ("bash", {...}) 调一个工具；[(...), (...)] 并行调几个；"文字" 结束本轮；
 Fail(状态码, 内容) 返回错误；REFUSE 返回 refusal；CUT 是超过输出上限被截断；Wait(秒, 步骤) 先等一会。
 步骤用完后回文字 "done"。
+并行的任务要分开给脚本时，在 steps 里用 "goal:<契约目标>" 作键。
 """
 
 import asyncio
 import json
+import re
 from collections import namedtuple
 
 from aiohttp import web
@@ -23,7 +25,7 @@ SHORT = {"bash": "mcp__sandbox__bash", "read_file": "mcp__sandbox__read_file",
          "write_file": "mcp__sandbox__write_file", "edit_file": "mcp__sandbox__edit_file",
          "submit": "mcp__kernel__submit", "ask": "mcp__kernel__ask",
          **{n: f"mcp__front__{n}" for n in (
-             "propose_task", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}}
+             "propose_task", "propose_plan", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}}
 
 
 def blocks(message):
@@ -76,6 +78,8 @@ class Model:
             else "front" if any(t.startswith("mcp__front__") for t in tools) else "worker"
         self.requests.append({"who": who, "body": body, "headers": dict(request.headers)})
         steps = self.steps.get(who)
+        if who == "lead" and (goal := re.search(r'"goal": "([^"]*)"', text_of(body.get("system", "")))):
+            steps = self.steps.get(f"goal:{goal[1]}", steps)  # 几个任务同时跑时按目标分开给脚本
         step = steps.pop(0) if steps else "done"
         if isinstance(step, Wait):
             await asyncio.sleep(step.seconds)

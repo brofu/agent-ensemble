@@ -37,7 +37,7 @@ TASK = {"id": 2, "goal": "写小游戏", "profile": "web", "state": "proposed", 
 DETAIL = {**TASK, "acceptance": [HUMAN_ITEM], "delivery": None, "checks": None, "question": None}
 PROPOSE = ("propose_task", {"goal": "写一个贪吃蛇", "profile": "web", "budget_usd": 2.5})
 FRONT_NAMES = {f"mcp__front__{n}" for n in (
-    "propose_task", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}
+    "propose_task", "propose_plan", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")}
 
 
 class Drop:
@@ -92,6 +92,8 @@ class FrontKernel(Kernel):
             return web.json_response({"budget_micros": 10_000_000, "spent_micros": 1_000_000})
         if what == "propose":
             return web.json_response({"task_id": 2})
+        if what == "propose_plan":
+            return web.json_response({"tasks": {"a": 3, "b": 4}})
         if what == "tasks":
             return web.json_response({"tasks": [TASK]})
         if what == "tasks/2":
@@ -312,6 +314,27 @@ def test_tools_and_errors(tmp_path):
     assert sent[0] == {"goal": "写一个贪吃蛇", "profile": "web", "budget_micros": 2_500_000}
     assert sent[1]["lead_tier"] == sent[1]["worker_tier"] == "light" and sent[1]["budget_micros"] == 1_000_000
     assert w.kernel.of("tasks/2/redraft") == [{"feedback": "加音效"}]
+
+
+def test_propose_plan_tool(tmp_path):
+    first = {"key": "a", "goal": "查资料", "profile": "research", "budget_usd": 1}
+    last = {"key": "b", "goal": "合并", "profile": "coding", "budget_usd": 2.5, "needs": ["a", 2],
+            "lead_tier": "light"}
+    w = FrontWorld(tmp_path, front=[
+        ("propose_plan", {"tasks": [first, last]}),
+        ("propose_plan", {"tasks": []}), ("propose_plan", {"tasks": [{"key": "a"}]}),
+        ("propose_plan", {"tasks": [{**first, "budget_usd": -1}]}),
+        ("propose_plan", {"tasks": [{**first, "needs": [1.5]}]}),
+        "提好了"])
+    go(w)
+    assert w.code == 0 and not reasons(w), w.err
+    results = w.results()
+    assert [error for _, error, _ in results] == [False, True, True, True, True], results
+    assert "a 是任务 3，b 是任务 4" in results[0][2]
+    assert w.kernel.of("propose_plan") == [{"tasks": [
+        {"key": "a", "goal": "查资料", "profile": "research", "budget_micros": 1_000_000, "needs": []},
+        {"key": "b", "goal": "合并", "profile": "coding", "budget_micros": 2_500_000, "needs": ["a", 2],
+         "lead_tier": "light"}]}]
 
 
 def test_builtin_tools_and_subagents_are_refused(tmp_path):

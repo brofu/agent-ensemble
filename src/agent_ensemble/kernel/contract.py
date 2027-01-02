@@ -95,6 +95,12 @@ def _check_files(files: Any) -> None:
         raise InvalidContract("check_files 合计不能超过 1 MiB")
 
 
+def check_inputs(c: dict[str, Any]) -> None:
+    """有前置任务时 inputs/ 下放前置成果，检查文件不能放在那里。"""
+    if bad := [p for p in c.get("check_files", {}) if p.split("/")[0] == "inputs"]:
+        raise InvalidContract(f"inputs/ 下是前置任务的成果，check_files 不能放在那里：{bad[0]}")
+
+
 def check_complete(c: dict[str, Any], has_input: bool = False) -> None:
     """批准前的检查：没有验收项就无法判定完成。"""
     check_shape(c)

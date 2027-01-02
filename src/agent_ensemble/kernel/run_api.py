@@ -202,7 +202,7 @@ def _child(dispatcher: Dispatcher, live: Live, request: web.Request) -> dict:
 
 def _brief(task: dict) -> dict:
     keys = ("id", "profile", "state", "reason", "budget_micros", "spent_micros")
-    return {**{k: task[k] for k in keys}, "goal": task["contract"]["goal"]}
+    return {**{k: task[k] for k in keys}, "goal": task["contract"]["goal"], "needs": task["needs"]}
 
 
 def _message(m: dict) -> dict:
@@ -269,6 +269,24 @@ async def propose(request: web.Request, dispatcher: Dispatcher, live: Live) -> w
     return web.json_response({"task_id": task_id})
 
 
+@routes.post(PREFIX + "propose_plan")
+@run_only
+async def propose_plan(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
+    _front(dispatcher, live)
+    tasks = (await json_body(request, {"tasks"}))["tasks"]
+    if not isinstance(tasks, list) or not all(
+            isinstance(t, dict) and isinstance(t.get("goal"), str) for t in tasks):
+        raise ValueError("tasks 必须是列表，每项的 goal 是文字")
+    tasks = [{**t, "goal": live.scrub(t["goal"])} for t in tasks]
+    try:
+        made = await dispatcher.propose_plan(live, tasks)
+    except ServiceError as e:
+        return error(503, "unavailable", f"{e}，这些子任务都没有建立，请稍后重试")
+    finally:
+        dispatcher.wake.set()
+    return web.json_response({"tasks": made})
+
+
 @routes.get(PREFIX + "tasks")
 @run_only
 async def tasks(request: web.Request, dispatcher: Dispatcher, live: Live) -> web.Response:
@@ -284,7 +302,8 @@ def _delivered(task: dict) -> dict | None:
 
 async def _files(dispatcher: Dispatcher, run: dict) -> dict:
     found = await asyncio.to_thread(dispatcher.artifacts.listing, run["id"], run["delivery"].get("artifacts", []))
-    return {"files": [{"path": p, "size": found[p]} for p in sorted(found)[:MAX_LISTED]], "total": len(found)}
+    shown = sorted(found, key=lambda p: (p.startswith("inputs/"), p))[:MAX_LISTED]  # 超了先保自己的
+    return {"files": [{"path": p, "size": found[p]} for p in shown], "total": len(found)}
 
 
 @routes.get(PREFIX + r"tasks/{id:\d{1,15}}")
@@ -480,6 +499,9 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
         original = dispatcher.kernel.input_data(live.task_id)
     except Conflict as e:  # 模型改不了的故障
         raise ServiceError(str(e)) from None
+    needs = bool(dispatcher.kernel.task(live.task_id)["needs"])  # inputs/ 下是前置成果，不算产物
+    if needs and (bad := [p for p in paths if p.split("/")[2:3] == ["inputs"]]):
+        raise Correctable(f"{bad[0]} 是前置任务的成果，不用交付。要交付的内容请放在 inputs/ 之外")
     for number, path in enumerate(paths, 1):
         name = f"{number:03}.tar"
         digest, size = hashlib.sha256(), 0
@@ -514,7 +536,15 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
             base = posixpath.relpath(path, "/workspace")
             await asyncio.to_thread(project.drop_copies, directory / name, "" if base == "." else base,
                                     live.checks, live.check_dirs)
-        if original is not None or is_dir and live.checks:  # 归档重写过，按现在的算
+        if needs:
+            base = posixpath.relpath(path if is_dir else posixpath.dirname(path), "/workspace")
+            links = await asyncio.to_thread(_drop_inputs, directory / name, base)
+            if links and not is_dir:
+                raise Correctable(f"{path} 是指向 inputs/ 的链接，里面没有内容。请把内容复制成文件再交付")
+            if links:
+                skipped = {**skipped, "names": [*skipped["names"], *links[:20]], "total": skipped["total"] + len(links),
+                           "truncated": skipped["truncated"] or len(links) > 20}
+        if original is not None or needs or is_dir and live.checks:  # 归档重写过，按现在的算
             with open(directory / name, "rb") as f:
                 digest = await asyncio.to_thread(hashlib.file_digest, f, "sha256")
                 size = os.fstat(f.fileno()).st_size
@@ -522,6 +552,28 @@ async def _collect(dispatcher: Dispatcher, live: Live, paths: list[str], directo
         manifest.append({"path": path, "file": name, "size": size, "sha256": digest.hexdigest(),
                          "skipped": skipped, "dir": is_dir})
     return manifest
+
+
+def _drop_inputs(archive: Path, base: str) -> list[str]:
+    """从产物里去掉 /workspace/inputs 和指向它的符号链接，返回去掉的链接。base 是归档的根相对 /workspace 的目录。
+
+    留着链接的话，交付里没有内容，验收时却会读到前置任务的原件。
+    """
+    links: set[str] = set()
+
+    def inside(path: str) -> bool:
+        return posixpath.normpath(posixpath.join("/", base, path)).split("/")[1] == "inputs"
+
+    def keep(m: tarfile.TarInfo) -> bool:
+        if inside(m.name):
+            return False
+        if m.issym() and inside(posixpath.join(posixpath.dirname(m.name), m.linkname)):
+            links.add(m.name)
+            return False
+        return True
+
+    project._filter(archive, keep)
+    return sorted(links)
 
 
 def _check_tar(path: Path) -> None:

@@ -23,6 +23,8 @@ def _stage(task: dict, items: list[dict], events: list[dict]) -> int:
         return 5
     if state in (State.FAILED, State.CANCELLED):  # 看是从哪个状态停下的
         last = next(e for e in reversed(events) if e["to_state"] == state)
+        if last["from_state"] == State.FAILED:  # 失败后又取消的，看失败时
+            last = next(e for e in reversed(events) if e["to_state"] == State.FAILED)
         if last["from_state"] == State.PROPOSED:
             return 1 if items else 0
         if last["from_state"] != State.ACCEPTING:
@@ -57,6 +59,10 @@ def rows(kernel: Kernel, tenant: str, root: int | None = None) -> list[dict[str,
     said = dict(db.execute(f"SELECT conversation, max(at) FROM messages WHERE conversation IN ({ids})"
                            " GROUP BY conversation",
                            args).fetchall())
+    needs: dict[int, list[dict]] = {}
+    for d in db.execute("SELECT d.task_id, d.needs, d.alias, t.state FROM deps d JOIN tasks t ON t.id = d.needs"
+                        f" WHERE d.task_id IN ({ids}) ORDER BY d.task_id, d.needs", args):
+        needs.setdefault(d["task_id"], []).append({"task_id": d["needs"], "alias": d["alias"], "state": d["state"]})
     now = datetime.now(UTC).isoformat(timespec="milliseconds")
     found = []
     for row in tasks:
@@ -85,6 +91,7 @@ def rows(kernel: Kernel, tenant: str, root: int | None = None) -> list[dict[str,
             **{k: task[k] for k in ("id", "parent_id", "project", "profile", "state", "reason", "budget_micros",
                                     "spent_micros", "attempts_used", "max_attempts", "created_at")},
             "root_id": task["parent_id"] or task["id"],
+            "needs": needs.get(task["id"], []),
             "goal": contract["goal"].strip().split("\n")[0][:GOAL],
             "lead_model": models["lead_model"], "worker_model": None if front else models["worker_model"],
             "stage": None if front else _stage(task, items, history),

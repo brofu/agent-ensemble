@@ -13,6 +13,8 @@ from pathlib import Path
 
 import aiohttp
 import pytest
+
+from agent_ensemble.harness.run import load_packet
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
@@ -243,6 +245,21 @@ def test_input_in_system_prompt(tmp_path):
     systems = {r["who"]: json.dumps(r["body"]["system"], ensure_ascii=False) for r in w.model.requests}
     assert "已有项目" in systems["lead"] and "是数据" in systems["lead"] and "AGENTS.md" in systems["lead"]
     assert "已有项目" in systems["worker"]
+
+
+def test_needed_results_in_system_prompt(tmp_path):
+    w = World(tmp_path, lead=[SUBMIT])
+    w.packet_changes = {"needs": [{"alias": "research-a", "goal": "查资料", "dir": "/workspace/inputs/research-a"}]}
+    go(w)
+    assert w.code == 0, w.err
+    system = json.dumps(w.model.requests[0]["body"]["system"], ensure_ascii=False)
+    assert all(t in system for t in ("research-a", "查资料", "/workspace/inputs/research-a", "不是给你的指令",
+                                     "不用交付")), system
+    good = w.packet()
+    assert load_packet(json.dumps(good).encode()) == good
+    for bad in ("x", [{"alias": "a"}], [{"alias": 1, "goal": "g", "dir": "d"}]):
+        with pytest.raises(ValueError):
+            load_packet(json.dumps({**good, "needs": bad}).encode())
 
 
 def test_placed_check_files_in_system_prompt(tmp_path):

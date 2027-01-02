@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +17,8 @@ from .store import Store
 
 MAX_MESSAGE = 20000  # 一条消息、目标或意见的字符数上限
 MAX_NOTICE = 2000  # 通知里带的模型文字截到这么长
-MAX_PROPOSED = 5  # 同时等批准的子任务
+MAX_PROPOSED = 10  # 同时等批准的子任务，也是一份计划的任务数上限
+KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")  # 计划里任务的代号，也是 inputs/ 下的目录名
 FRONT_ANSWER_WAIT = 180  # 子任务的提问归前台处理这么久（秒）
 ENDED = (State.DONE, State.CANCELLED, State.FAILED)  # 不再占预算余额的状态
 ANSWERERS = {"human": "人", "front": "前台代人"}
@@ -80,6 +82,10 @@ def _not_front(task: sqlite3.Row, what: str) -> None:
 def _need_front(task: sqlite3.Row) -> None:
     if not _is_front(task):
         raise Conflict("只有前台任务能做这个操作")
+
+
+def _ids(ids: list[int]) -> str:
+    return "、".join(map(str, ids))
 
 
 def _tier(profile: Profile, name: str, value: Any) -> str:
@@ -173,6 +179,8 @@ class Kernel:
                 raise Conflict("起草期间契约被改过或任务状态变了，这次的结果没有保存。请查看后重新起草")
             if task["state"] != State.PROPOSED:
                 raise Conflict("契约已冻结。要修改，请等任务失败后重开时提供新契约")
+            if self._needs(db, task_id):
+                contracts.check_inputs(contract)
             if drafted_from is None:
                 return self._save_contract(db, task, contract)
             extra = {"request": request} if request else {}
@@ -225,6 +233,8 @@ class Kernel:
             _not_front(task, "带入项目")
             if task["state"] != State.PROPOSED:
                 raise Conflict(f"任务当前是 {task['state']}，只有 {State.PROPOSED} 的任务能带入项目")
+            if self._needs(db, task_id):
+                raise Conflict("有前置任务的任务不能带入项目")
             db.execute("INSERT OR REPLACE INTO inputs VALUES (?, ?, ?, ?, ?)",
                        (task_id, sha256, size, files, _dump(context)))
             self._event(db, task_id, Actor.HUMAN, "input", {"sha256": sha256, "size": size, "files": files})
@@ -252,32 +262,71 @@ class Kernel:
         """不改任何东西地检查能否批准，返回契约和模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
         _not_front(task, "批准")
-        contract = self._check_approval(task, version, self.input(task_id))
+        contract = self._check_approval(task, version, self.input(task_id), self._needs(self.store.db, task_id))
         if task["state"] != State.PROPOSED:
             raise Conflict(f"任务当前是 {task['state']}，此操作要求 {State.PROPOSED}")
         return contract, task["profile"]
 
     @staticmethod
-    def _check_approval(task: sqlite3.Row, version: int, record: dict | None) -> dict[str, Any]:
+    def _check_approval(task: sqlite3.Row, version: int, record: dict | None,
+                        needs: list[int]) -> dict[str, Any]:
         if task["contract_version"] != version:
             raise Conflict(f"契约已更新到第 {task['contract_version']} 版，请重新查看")
         contract = json.loads(task["contract"])
         contracts.check_complete(contract, record is not None)
+        if needs:
+            contracts.check_inputs(contract)
         return contract
 
     def approve(self, task_id: int, version: int, probed: str | None = None,
                 check_env: dict[str, Any] | None = None) -> None:
         """批准指定版本的契约。版本不符说明人看到的不是最新内容。check_env 是试跑用的环境，一起冻结。"""
         with self.store.write() as db:
-            task = self._task(db, task_id)
-            _not_front(task, "批准")
-            record = self.input(task_id)
-            self._check_approval(task, version, record)
-            if probed is not None and probed != (record["sha256"] if record else ""):
-                raise Conflict("试跑期间带入的项目换过了，请重新批准")
-            self._move(db, task, State.READY, Actor.HUMAN,
-                       {"contract_version": version, "check_env": check_env}, require=State.PROPOSED)
-            self._save_env(db, task_id, check_env)
+            self._approve(db, self._task(db, task_id), version, probed, check_env)
+
+    def _approve(self, db: sqlite3.Connection, task: sqlite3.Row, version: int, probed: str | None,
+                 check_env: dict[str, Any] | None) -> None:
+        _not_front(task, "批准")
+        record = self.input(task["id"])
+        self._check_approval(task, version, record, self._needs(db, task["id"]))
+        if probed is not None and probed != (record["sha256"] if record else ""):
+            raise Conflict("试跑期间带入的项目换过了，请重新批准")
+        self._move(db, task, State.READY, Actor.HUMAN,
+                   {"contract_version": version, "check_env": check_env}, require=State.PROPOSED)
+        self._save_env(db, task["id"], check_env)
+
+    def approve_plan(self, root: int, versions: dict[int, int],
+                     probes: dict[int, tuple[str | None, dict[str, Any] | None]] | None = None) -> None:
+        """一次批准一批子任务：全部通过，或全部不批准。probes 是 {任务: (试跑时的项目, 检查环境)}。"""
+        with self.store.write() as db:
+            for task_id in sorted(versions):
+                try:
+                    self._check_planned(db, root, task_id, versions)
+                    self._approve(db, self._task(db, task_id), versions[task_id],
+                                  *(probes or {}).get(task_id, (None, None)))
+                except (NotFound, Conflict, ValueError) as e:
+                    raise type(e)(f"任务 {task_id}：{e}") from None
+
+    def approvable_plan(self, root: int, versions: dict[int, int]) -> dict[int, tuple[dict[str, Any], str]]:
+        """不改任何东西地检查整批能否批准，返回 {任务: (契约, 模板名)}。试跑之前用。"""
+        if not versions:
+            raise ValueError("tasks 至少要有一个任务")
+        found = {}
+        for task_id in sorted(versions):
+            try:
+                self._check_planned(self.store.db, root, task_id, versions)
+                found[task_id] = self.approvable(task_id, versions[task_id])
+            except (NotFound, Conflict, ValueError) as e:
+                raise type(e)(f"任务 {task_id}：{e}") from None
+        return found
+
+    def _check_planned(self, db: sqlite3.Connection, root: int, task_id: int, versions: dict[int, int]) -> None:
+        if self._task(db, task_id)["parent_id"] != root:
+            raise NotFound("这个 project 里没有它")
+        left = [n for n in self._needs(db, task_id)
+                if n not in versions and self._task(db, n)["state"] == State.PROPOSED]
+        if left:
+            raise Conflict(f"前置任务 {_ids(left)} 还没批准，请一起批准")
 
     def answer(self, task_id: int, text: str, question_id: int | None = None) -> None:
         """人答复提问。给了 question_id 就只答这一个，防止答到别的提问上。和前台代答先到先得。"""
@@ -367,12 +416,17 @@ class Kernel:
             self._cancel(db, task)
             if _is_front(task):  # 子任务一并取消
                 for child in self._children(db, task_id):
-                    if child["state"] not in ENDED:
-                        self._cancel(db, child)
+                    if self._task(db, child["id"])["state"] not in ENDED:  # 可能已经随前置任务取消了
+                        self._cancel(db, self._task(db, child["id"]))
+            else:  # 依赖它的任务永远不可能开始
+                for other in self._dependents(db, task_id):
+                    if other["state"] not in (State.DONE, State.CANCELLED):  # 失败的也取消，免得重开后永远等着
+                        self._cancel(db, other, {"because": task_id})
+                        self._notify(db, other, "cancelled", wake=False)
             self._notify(db, task, "cancelled", wake=False)
 
-    def _cancel(self, db: sqlite3.Connection, task: sqlite3.Row) -> None:
-        self._move(db, task, State.CANCELLED, Actor.HUMAN)
+    def _cancel(self, db: sqlite3.Connection, task: sqlite3.Row, data: dict[str, Any] | None = None) -> None:
+        self._move(db, task, State.CANCELLED, Actor.HUMAN, data)
         if run := self._open_run(db, task["id"]):
             self._end_run(db, run["id"], "cancelled")
 
@@ -380,6 +434,8 @@ class Kernel:
         """不改任何东西地检查能否重开，返回模板名。试跑验收项之前用。"""
         task = self._task(self.store.db, task_id)
         self._check_reopen(task, self.input(task_id), **changes)
+        if changes.get("contract") is not None and self._needs(self.store.db, task_id):
+            contracts.check_inputs(changes["contract"])
         self._check_family(self.store.db, task, changes.get("budget_micros"), changes.get("contract"))
         return task["profile"]
 
@@ -437,6 +493,8 @@ class Kernel:
             task = self._task(db, task_id)
             lead_tier, worker_tier = self._check_reopen(
                 task, self.input(task_id), budget_micros, contract, lead_tier, worker_tier)
+            if contract is not None and self._needs(db, task_id):
+                contracts.check_inputs(contract)
             self._check_family(db, task, budget_micros, contract)
             data = {"budget_micros": budget_micros,
                     "lead_tier": lead_tier, "worker_tier": worker_tier}
@@ -467,6 +525,8 @@ class Kernel:
                 self._count_turn(db, task)
                 return run["id"]
             check(State(task["state"]), State.RUNNING, Actor.SCHEDULER)
+            if left := [n for n in self._needs(db, task_id) if self._task(db, n)["state"] != State.DONE]:
+                raise Conflict(f"前置任务 {_ids(left)} 还没有验收通过")
             run_id = db.execute(
                 "INSERT INTO runs(task_id, lead_model, worker_model, started_at)"
                 " VALUES (?, ?, ?, ?)",
@@ -579,27 +639,103 @@ class Kernel:
     def propose(self, run_id: int, goal: str, profile: str, budget_micros: int,
                 lead_tier: str | None = None, worker_tier: str | None = None) -> int:
         """前台派生子任务，返回编号。只是提议，人批准后才执行。"""
+        spec = self._spec(goal, profile, budget_micros, lead_tier, worker_tier)
+        with self.store.write() as db:
+            root = self._front_turn(db, run_id)
+            self._room(db, root, 1, budget_micros)
+            return self._spawn(db, root, run_id, spec)
+
+    def propose_plan(self, run_id: int, tasks: list[dict[str, Any]]) -> dict[str, int]:
+        """前台一次派生一组有依赖关系的子任务，返回 {代号: 任务编号}。全部建成或全部不建。
+
+        每项：key、goal、profile、budget_micros、needs（本计划里的代号，或已有任务的编号），可选模型档位。
+        """
+        if not isinstance(tasks, list) or not 0 < len(tasks) <= MAX_PROPOSED:
+            raise ValueError(f"tasks 须有 1 到 {MAX_PROPOSED} 个任务")
+        specs: dict[str, tuple] = {}
+        needs: dict[str, list] = {}
+        fields = {"key", "goal", "profile", "budget_micros"}
+        for item in tasks:
+            if not isinstance(item, dict) or not fields <= set(item) <= fields | {"needs", "lead_tier", "worker_tier"}:
+                raise ValueError("每个任务需要 key、goal、profile、budget_micros，可选 needs、lead_tier、worker_tier")
+            key, wanted = item["key"], item.get("needs", [])
+            if not isinstance(key, str) or not KEY.fullmatch(key):
+                raise ValueError(f"key 只能用小写字母、数字和连字符，最多 31 个字符，不能以连字符开头：{key!r}")
+            if key in specs:
+                raise ValueError(f"key 重复：{key}")
+            if not isinstance(wanted, list) or not all(type(n) in (str, int) for n in wanted):
+                raise ValueError(f"{key} 的 needs 须是列表，元素是本计划里的 key 或已有任务的编号")
+            if len(set(wanted)) != len(wanted) or key in wanted:
+                raise ValueError(f"{key} 的 needs 不能重复，也不能依赖自己")
+            specs[key] = self._spec(item["goal"], item["profile"], item["budget_micros"],
+                                    item.get("lead_tier"), item.get("worker_tier"))
+            needs[key] = wanted
+        if unknown := [n for wanted in needs.values() for n in wanted if type(n) is str and n not in specs]:
+            raise ValueError(f"needs 里的 {unknown[0]!r} 不是本计划里的 key；已有任务请用整数编号")
+        order: list[str] = []  # 前置在前
+        while len(order) < len(specs):
+            ready = [k for k in specs if k not in order
+                     and all(type(n) is int or n in order for n in needs[k])]
+            if not ready:
+                raise ValueError("依赖不能成环：" + "、".join(k for k in specs if k not in order))
+            order += ready
+        with self.store.write() as db:
+            root = self._front_turn(db, run_id)
+            self._room(db, root, len(specs), sum(spec[2] for spec in specs.values()))
+            made: dict[str, int] = {}
+            for key in order:
+                links: dict[str, int] = {}  # 代号 -> 任务
+                for n in needs[key]:
+                    alias, other = (n, made[n]) if type(n) is str else self._existing(db, root, n)
+                    if alias in links:
+                        raise ValueError(f"{key} 的前置任务里有两个代号都是 {alias}")
+                    links[alias] = other
+                made[key] = self._spawn(db, root, run_id, specs[key], key)
+                for alias, other in links.items():
+                    db.execute("INSERT INTO deps VALUES (?, ?, ?)", (made[key], other, alias))
+        return {key: made[key] for key in specs}
+
+    def _spec(self, goal: Any, profile: Any, budget_micros: Any, lead_tier: Any, worker_tier: Any) -> tuple:
         _text("目标", goal)
         _positive("预算", budget_micros)
         template = self._template(profile)
         lead_tier = _tier(template, "主模型档位", template.lead if lead_tier is None else lead_tier)
         worker_tier = _tier(
             template, "干活模型档位", template.worker if worker_tier is None else worker_tier)
-        with self.store.write() as db:
-            root = self._front_turn(db, run_id)
-            if sum(c["state"] == State.PROPOSED for c in self._children(db, root["id"])) >= MAX_PROPOSED:
-                raise Conflict(f"等批准的子任务最多 {MAX_PROPOSED} 个，请先让人处理")
-            left = root["budget_micros"] - self._committed(db, root["id"]) - root["spent_micros"]
-            if budget_micros > left:
-                raise ValueError(f"project 预算不够：还剩 {max(0, left) / 1_000_000:.6f} 美元")
-            task = db.execute(
-                "INSERT INTO tasks(project_id, parent_id, state, contract, profile, budget_micros,"
-                " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, 3, 3600, ?, ?, ?)",
-                (root["project_id"], root["id"], State.PROPOSED, _dump(contracts.draft(goal)), profile,
-                 budget_micros, lead_tier, worker_tier, _now()),
-            ).lastrowid
-            self._event(db, task, Actor.RUN, "created", {"goal": goal}, run_id, to_state=State.PROPOSED)
+        return goal, profile, budget_micros, lead_tier, worker_tier
+
+    def _room(self, db: sqlite3.Connection, root: sqlite3.Row, count: int, budget_micros: int) -> None:
+        """再派生 count 个、合计预算 budget_micros 的子任务放不放得下。"""
+        waiting = sum(c["state"] == State.PROPOSED for c in self._children(db, root["id"]))
+        if waiting + count > MAX_PROPOSED:
+            raise Conflict(f"等批准的子任务最多 {MAX_PROPOSED} 个，现在已有 {waiting} 个，请先让人处理")
+        left = root["budget_micros"] - self._committed(db, root["id"]) - root["spent_micros"]
+        if budget_micros > left:
+            raise ValueError(f"project 预算不够：还剩 {max(0, left) / 1_000_000:.6f} 美元")
+
+    def _existing(self, db: sqlite3.Connection, root: sqlite3.Row, task_id: int) -> tuple[str, int]:
+        """计划依赖的已有任务：返回它的代号和编号。"""
+        row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone() \
+            if 0 < task_id < 2**53 else None
+        if row is None or row["parent_id"] != root["id"]:
+            raise ValueError(f"needs 里的任务 {task_id} 不是本 project 的子任务")
+        if row["state"] == State.CANCELLED:
+            raise Conflict(f"任务 {task_id} 已取消，不能依赖它")
+        created = db.execute("SELECT data FROM events WHERE task_id = ? AND kind = 'created'",
+                             (task_id,)).fetchone()
+        return json.loads(created["data"]).get("key") or f"task-{task_id}", task_id
+
+    def _spawn(self, db: sqlite3.Connection, root: sqlite3.Row, run_id: int, spec: tuple, key: str = "") -> int:
+        goal, profile, budget_micros, lead_tier, worker_tier = spec
+        task = db.execute(
+            "INSERT INTO tasks(project_id, parent_id, state, contract, profile, budget_micros,"
+            " max_attempts, timeout_s, lead_tier, worker_tier, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 3, 3600, ?, ?, ?)",
+            (root["project_id"], root["id"], State.PROPOSED, _dump(contracts.draft(goal)), profile,
+             budget_micros, lead_tier, worker_tier, _now()),
+        ).lastrowid
+        self._event(db, task, Actor.RUN, "created", {"goal": goal, **({"key": key} if key else {})}, run_id,
+                    to_state=State.PROPOSED)
         return task
 
     def withdraw(self, run_id: int, task_id: int) -> None:
@@ -642,6 +778,10 @@ class Kernel:
                 attempted = True
                 # 人改过契约，之前的请求就作废
                 covered = max(covered, e["id"] if e["actor"] == Actor.HUMAN else data.get("request", 0))
+            if any(self._task(db, n)["state"] == State.PROPOSED and not db.execute(
+                    "SELECT 1 FROM events WHERE task_id = ? AND kind IN ('contract', 'draft_failed')",
+                    (n,)).fetchone() for n in self._needs(db, row["id"])):
+                continue  # 等前置任务的标准先起草出来
             if request > covered or not (attempted or request):
                 found.append({"task_id": row["id"], "version": row["contract_version"],
                               "request": request, "feedback": feedback})
@@ -720,13 +860,14 @@ class Kernel:
         return task
 
     def _notify(self, db: sqlite3.Connection, task: sqlite3.Row, kind: str,
-                data: dict[str, Any] | None = None, *, wake: bool = True) -> None:
+                data: dict[str, Any] | None = None, *, wake: bool = True, more: str = "") -> None:
         """子任务有进展时给前台根任务留一条消息，前台在等着就唤醒它。"""
         root = self._front_root(db, task)
         if root is None or root["state"] in (State.DONE, State.CANCELLED):
             return
         data = {"task_id": task["id"], "kind": kind, **(data or {})}
-        board.post(db, root["id"], task["id"], "system", "notice", NOTICES[kind].format(task["id"]), data=data)
+        board.post(db, root["id"], task["id"], "system", "notice", NOTICES[kind].format(task["id"]) + more,
+                   data=data)
         if wake:
             self._wake(db, root, {"task_id": task["id"], "kind": kind})
 
@@ -906,11 +1047,11 @@ class Kernel:
         rows = self.store.db.execute(
             "SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id"
             " WHERE ? IS NULL OR p.tenant_id = ? ORDER BY t.id", (tenant, tenant)).fetchall()
-        return [self._view(r) for r in rows]
+        return self._linked([self._view(r) for r in rows])
 
     def task(self, task_id: int) -> dict[str, Any]:
         db = self.store.db
-        view = self._view(self._task(db, task_id))
+        view = self._linked([self._view(self._task(db, task_id))])[0]
         view["input"] = self.input(task_id)
 
         def rows(table: str) -> list[dict[str, Any]]:
@@ -926,6 +1067,38 @@ class Kernel:
         for run in view["runs"]:
             run["delivery"] = json.loads(run["delivery"]) if run["delivery"] else None
         return view
+
+    def _linked(self, views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """附上依赖关系，以及前置任务的标准是否在本任务起草之后又变过。"""
+        db = self.store.db
+        needs: dict[int, list[dict]] = {}
+        needed_by: dict[int, list[int]] = {}
+        for d in db.execute("SELECT d.task_id, d.needs, d.alias, t.state FROM deps d"
+                            " JOIN tasks t ON t.id = d.needs ORDER BY d.task_id, d.needs").fetchall():
+            needs.setdefault(d["task_id"], []).append(
+                {"task_id": d["needs"], "alias": d["alias"], "state": d["state"]})
+            needed_by.setdefault(d["needs"], []).append(d["task_id"])
+        for view in views:
+            view["needs"] = needs.get(view["id"], [])
+            view["needed_by"] = needed_by.get(view["id"], [])
+            view["stale_contract"] = bool(
+                view["needs"] and view["state"] in (State.PROPOSED, State.READY) and db.execute(
+                    "SELECT 1 FROM deps d JOIN events e ON e.task_id = d.needs AND e.kind = 'contract'"
+                    " WHERE d.task_id = ? AND e.id > (SELECT max(id) FROM events WHERE task_id = ?"
+                    " AND kind = 'contract')", (view["id"], view["id"])).fetchone())
+        return views
+
+    def handoff(self, task_id: int) -> list[tuple[str, int, list[dict]]]:
+        """各前置任务验收通过的那次交付：[(代号, Run 编号, 产物清单)]。"""
+        found = []
+        for need in self.task(task_id)["needs"]:
+            run = self.store.db.execute(
+                "SELECT id, delivery FROM runs WHERE task_id = ? AND outcome = 'submitted'"
+                " ORDER BY id DESC LIMIT 1", (need["task_id"],)).fetchone()
+            if need["state"] != State.DONE or run is None:
+                raise Conflict(f"前置任务 {need['task_id']} 还没有验收通过")
+            found.append((need["alias"], run["id"], json.loads(run["delivery"]).get("artifacts", [])))
+        return found
 
     def run(self, run_id: int) -> dict[str, Any]:
         """一个 Run，附带任务当前的状态。"""
@@ -966,6 +1139,18 @@ class Kernel:
         if row is None:
             raise NotFound(f"没有任务 {task_id}")
         return row
+
+    @staticmethod
+    def _needs(db: sqlite3.Connection, task_id: int) -> list[int]:
+        return [r[0] for r in db.execute("SELECT needs FROM deps WHERE task_id = ? ORDER BY needs", (task_id,))]
+
+    @staticmethod
+    def _dependents(db: sqlite3.Connection, task_id: int) -> list[sqlite3.Row]:
+        """直接和间接依赖它的任务。"""
+        return db.execute(
+            "WITH RECURSIVE after(id) AS (SELECT task_id FROM deps WHERE needs = ?"
+            " UNION SELECT d.task_id FROM deps d JOIN after a ON d.needs = a.id)"
+            " SELECT t.* FROM tasks t JOIN after a ON a.id = t.id ORDER BY t.id", (task_id,)).fetchall()
 
     @staticmethod
     def _open_run(db: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:
@@ -1011,7 +1196,9 @@ class Kernel:
         self._move(db, task, target, actor, {"reason": reason, **data}, run_id=run_id,
                    reason=None if retry else reason)
         if not retry:
-            self._notify(db, task, "failed", {"reason": reason})
+            blocked = [t["id"] for t in self._dependents(db, task["id"]) if t["state"] not in ENDED]
+            self._notify(db, task, "failed", {"reason": reason, **({"blocked": blocked} if blocked else {})},
+                         more=f"。任务 {_ids(blocked)} 依赖它，停住等人处理" if blocked else "")
         return target
 
     def _move(self, db: sqlite3.Connection, task: sqlite3.Row, target: State, actor: Actor,

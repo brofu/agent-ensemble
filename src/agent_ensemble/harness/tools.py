@@ -134,7 +134,8 @@ def definer(run):
     def define(name: str, description: str, required: dict, optional: dict | None = None):
         fields = {**required, **(optional or {})}
         schema = {"type": "object", "required": list(required), "properties": {
-            k: {"type": t, **({"items": {"type": "string"}} if t == "array" else {})} for k, t in fields.items()}}
+            k: t if isinstance(t, dict) else {"type": t, **({"items": {"type": "string"}} if t == "array" else {})}
+            for k, t in fields.items()}}
 
         def wrap(handler):
             async def call(args: dict) -> dict:

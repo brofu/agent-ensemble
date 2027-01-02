@@ -204,7 +204,7 @@ def test_propose_limits_and_budget(k):
     k.record_spent(root, USD)
     with pytest.raises(ValueError, match="还剩"):
         k.propose(run_id, "g", "coding", 9 * USD + 1)
-    children = [k.propose(run_id, f"目标{i}", "web", USD, lead_tier="light") for i in range(5)]
+    children = [k.propose(run_id, f"目标{i}", "web", USD // 2, lead_tier="light") for i in range(10)]
     with pytest.raises(Conflict):
         k.propose(run_id, "g", "coding", 1)
     t = k.task(children[0])

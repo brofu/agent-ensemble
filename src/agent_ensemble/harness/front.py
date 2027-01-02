@@ -21,7 +21,7 @@ from .tools import ToolError, _check, clip, definer
 
 PROJECT_KEY = "front"
 FRONT_TOOLS = [f"mcp__front__{n}" for n in (
-    "propose_task", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")]
+    "propose_task", "propose_plan", "list_tasks", "read_task", "suggest_change", "answer_task", "read_artifact")]
 SENDERS = {"human": "人", "system": "系统通知", "task": "子任务提问"}
 CUT_NOTE = "\n\n（回复太长，后面的部分已截断）"
 PROPOSE_TIMEOUT = 60
@@ -34,7 +34,8 @@ SYSTEM = """你是这个 project 的前台，直接和人对话。用对方的�
 
 怎么做：
 - 先弄清目标。缺关键信息才问，一次最多问两三个。
-- 要做事就用 propose_task，不要假装自己做了。能作为一个任务就不要拆成几个。
+- 要做事就用 propose_task，不要假装自己做了。能作为一个任务就不要拆成几个。只有需要分先后、或能并行的几件事，才用 propose_plan 一次提出。
+- 任务失败时，告诉人哪些任务被它挡住、可以重开或取消。不要自己另提任务绕过去。
 - 契约起草好时，用人话讲清将检查什么、预算多少、有没有问题要他定。
 - 讲验收标准时说清每条由谁判：程序检查、按规则判（kind 为 model，独立的模型先按规则给意见，最后由人拍板）、还是人来判。\
 类别你改不了；被要求时请他在界面的批准卡片上选，或用 suggest_change 请内核重新起草。
@@ -156,13 +157,22 @@ def _usd(micros: int) -> float:
 
 
 def _brief(task: dict) -> dict:
-    return {"编号": task["id"], "目标": task["goal"], "模板": task["profile"], "状态": task["state"],
+    needs = [{"编号": n["task_id"], "代号": n["alias"], "状态": n["state"]} for n in task.get("needs", [])]
+    return {**({"前置任务": needs} if needs else {}),
+            "编号": task["id"], "目标": task["goal"], "模板": task["profile"], "状态": task["state"],
             "原因": task["reason"], "预算（美元）": _usd(task["budget_micros"]),
             "已记账的花费（美元，可能晚几秒）": _usd(task["spent_micros"])}
 
 
 def _show(value) -> str:
     return clip(json.dumps(value, ensure_ascii=False, indent=1))
+
+
+def _micros(budget) -> int:
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) \
+            or not 1e-6 <= budget <= 1e9:
+        raise ToolError("budget_usd 须为正数（美元）")
+    return round(budget * 1_000_000)
 
 
 def _id(value) -> int:
@@ -197,17 +207,48 @@ def build(run: Run, kernel: Kernel) -> dict:
             {"goal": "string", "profile": "string", "budget_usd": "number"},
             {"lead_tier": "string", "worker_tier": "string"})
     async def propose_task(args):
-        budget = args["budget_usd"]
-        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) \
-                or not 1e-6 <= budget <= 1e9:
-            raise ToolError("budget_usd 须为正数（美元）")
         body = {"goal": _check(args["goal"], str, "goal"), "profile": _check(args["profile"], str, "profile"),
-                "budget_micros": round(budget * 1_000_000)}
+                "budget_micros": _micros(args["budget_usd"])}
         for name in ("lead_tier", "worker_tier"):
             if args.get(name) is not None:
                 body[name] = _check(args[name], str, name)
         data = await call("POST", "propose", json=body, unknown=RECHECK, timeout=PROPOSE_TIMEOUT)
         return f"已提出，任务编号 {data.get('task_id')}。内核正在起草验收标准，起草好后要等人在界面上批准"
+
+    item = {"type": "object", "required": ["key", "goal", "profile", "budget_usd"], "properties": {
+        **{k: {"type": "string"} for k in ("key", "goal", "profile", "lead_tier", "worker_tier")},
+        "budget_usd": {"type": "number"},
+        "needs": {"type": "array", "items": {"type": ["string", "integer"]}}}}
+
+    @define("propose_plan",
+            "一次提出一组有依赖关系的子任务（最多 10 个）。只在需要先后顺序、或有能并行的多件事时用。"
+            "依赖是硬性的：needs 里的任务全部验收通过，它才开始；后一个任务在 inputs/<前一个的 key>/ 拿到前一个的成果。"
+            "key 用小写字母、数字和连字符；needs 里填本次的 key，已有任务填整数编号。"
+            "每个 goal 要写完整（起草和执行的人看不到对话），写明交付哪些文件；"
+            "任务之间只能靠交付的文件传递信息，后面的任务要知道的接口、数据来源和取舍，要求前面的任务写进文件；"
+            "最后应有一个任务依赖其余任务，负责合并并检查合起来的结果。"
+            "每项还要 profile 和 budget_usd（美元），可选值同 propose_task",
+            {"tasks": {"type": "array", "items": item, "minItems": 1, "maxItems": 10}})
+    async def propose_plan(args):
+        tasks = _check(args["tasks"], list, "tasks")
+        if not 0 < len(tasks) <= 10:
+            raise ToolError("tasks 须有 1 到 10 个任务")
+        body = []
+        for task in tasks:
+            if not isinstance(task, dict) or not {"key", "goal", "profile", "budget_usd"} <= set(task):
+                raise ToolError("每个任务需要 key、goal、profile、budget_usd")
+            needs = _check(task.get("needs") or [], list, "needs")
+            if not all(type(n) in (str, int) for n in needs):
+                raise ToolError("needs 的元素是 key 或任务编号")
+            entry = {k: _check(task[k], str, k) for k in ("key", "goal", "profile")}
+            entry |= {"budget_micros": _micros(task["budget_usd"]), "needs": needs}
+            for name in ("lead_tier", "worker_tier"):
+                if task.get(name) is not None:
+                    entry[name] = _check(task[name], str, name)
+            body.append(entry)
+        data = await call("POST", "propose_plan", json={"tasks": body}, unknown=RECHECK, timeout=PROPOSE_TIMEOUT)
+        made = "，".join(f"{key} 是任务 {id}" for key, id in data.get("tasks", {}).items())
+        return f"已提出：{made}。内核按依赖顺序起草验收标准，起草好后要等人在界面上批准"
 
     @define("list_tasks", "列出本 project 的子任务：状态、预算和花费", {})
     async def list_tasks(args):
@@ -251,4 +292,4 @@ def build(run: Run, kernel: Kernel) -> dict:
         return clip(f"[{found['note']}；{found['path']}，共 {found['size']} 字节{cut}]\n{found['content']}")
 
     return {"front": create_sdk_mcp_server(
-        "front", tools=[propose_task, list_tasks, read_task, suggest_change, answer_task, read_artifact])}
+        "front", tools=[propose_task, propose_plan, list_tasks, read_task, suggest_change, answer_task, read_artifact])}

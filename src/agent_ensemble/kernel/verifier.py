@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..verifier.checks import MAX_BROKEN, MAX_PROBE, PROBE_RUNS
@@ -54,6 +56,8 @@ class Job:
     task_id: int = 0
     run_id: int = 0
     base: bytes | None = None  # 试跑带入的原项目
+    needs: Path | None = None  # 正式验收放入的前置成果，内核从原件合成
+    needs_sha: str = ""
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     sandbox_token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     why: str = ""  # 这个容器说的出错原因和类别
@@ -182,7 +186,9 @@ class Verifier:
                 await asyncio.to_thread(self._artifact, run_id, artifact)
             job = Job("check", self._name(run_id), contract, progress, task_id, run_id)
             if job.programs():
-                await self._run(job, env)  # 结果在收到报告时记录
+                handoff = self.d.handoff(task_id) if task["needs"] else contextlib.nullcontext((None, ""))
+                async with handoff as (job.needs, job.needs_sha):
+                    await self._run(job, env)  # 结果在收到报告时记录
             else:
                 self.kernel.record_checks(run_id, {}, {})
             self.d.wake.set()
@@ -265,7 +271,7 @@ class Verifier:
             "artifacts": [{"path": a["path"], "dir": a.get("dir", False), "file": a["file"], "sha256": a["sha256"]}
                           for a in delivery.get("artifacts", [])],
             "base": "" if job.base is None else hashlib.sha256(job.base).hexdigest(),
-            "done": done, "broken": job.progress.broken,
+            "needs": job.needs_sha, "done": done, "broken": job.progress.broken,
             "retry": [self.config.retry_base, self.config.retry_max],
             "sandbox": {"url": self.config.harness_sandbox_url, "group": job.name, "token": job.sandbox_token},
             "kernel": {"url": self.config.harness_kernel_url, "token": job.token}}}

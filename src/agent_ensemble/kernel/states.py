@@ -53,7 +53,8 @@ _ONE: dict[tuple[State, State], Actor] = {
     (S.FAILED, S.READY): A.HUMAN,
     **{
         (s, S.CANCELLED): A.HUMAN
-        for s in (S.PROPOSED, S.READY, S.RUNNING, S.ACCEPTING, S.WAITING)
+        # 失败的也能取消：人放弃它，依赖它的任务随之取消
+        for s in (S.PROPOSED, S.READY, S.RUNNING, S.ACCEPTING, S.WAITING, S.FAILED)
     },
 }
 

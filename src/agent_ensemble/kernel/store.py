@@ -5,8 +5,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = 8  # 表结构版本，记在 PRAGMA user_version
-UPGRADABLE = (4, 5, 6, 7)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上，消息和提问搬进新表
+VERSION = 9  # 表结构版本，记在 PRAGMA user_version
+UPGRADABLE = (4, 5, 6, 7, 8)  # 少的新表建表时补上，少的新列用 ALTER TABLE 补上，消息和提问搬进新表
 
 SCHEMA = """
 -- 本内核库的随机标识，区分不同库里重复的 Run 编号
@@ -56,6 +56,20 @@ CREATE TABLE IF NOT EXISTS inputs (  -- 任务带入的已有项目，归档在 
     context TEXT NOT NULL      -- 起草时要给模型看的文件，JSON 列表
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON runs(task_id) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS deps (  -- 任务依赖：needs 验收通过前 task_id 不能开始；alias 是成果放在 inputs/ 下的目录名
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    needs INTEGER NOT NULL REFERENCES tasks(id),
+    alias TEXT NOT NULL,
+    PRIMARY KEY (task_id, needs),
+    UNIQUE (task_id, alias)
+);
+CREATE TRIGGER IF NOT EXISTS deps_no_update BEFORE UPDATE ON deps
+BEGIN SELECT RAISE(ABORT, 'deps are fixed'); END;
+CREATE TRIGGER IF NOT EXISTS deps_no_delete BEFORE DELETE ON deps
+BEGIN SELECT RAISE(ABORT, 'deps are fixed'); END;
+CREATE TRIGGER IF NOT EXISTS runs_need_deps BEFORE INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM deps d JOIN tasks t ON t.id = d.needs WHERE d.task_id = NEW.task_id AND t.state != 'done')
+BEGIN SELECT RAISE(ABORT, 'needed tasks are not done'); END;
 CREATE TABLE IF NOT EXISTS messages (  -- 消息板（board.py）：对话、通知、提问和答复
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation INTEGER NOT NULL REFERENCES tasks(id),  -- 前台根任务；没有前台的任务用它自己

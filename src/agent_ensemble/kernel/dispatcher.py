@@ -13,9 +13,10 @@ import logging
 import os
 import secrets
 import shutil
+import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ from typing import Any
 import aiohttp
 
 from .. import project
-from ..verifier.checks import _tar
+from ..verifier.checks import MAX_PUT, _tar
 from .artifacts import Artifacts
 from .kernel import Conflict, Kernel
 from .profiles import FRONT, PROFILES, TIERS
@@ -407,16 +408,33 @@ class Dispatcher:
 
     async def propose(self, live: Live, **fields: Any) -> int:
         """派生子任务：先记下，调低前台上限并确认没超，才算数。请求断开也会做完或撤销。"""
-        task = asyncio.create_task(self._propose(live, fields))
+        return await self._shielded(live, lambda: [self.kernel.propose(live.run_id, **fields)],
+                                    lambda made: made[0])
+
+    async def propose_plan(self, live: Live, tasks: list) -> dict[str, int]:
+        """派生一组子任务，规则同 propose：要么全部算数，要么全部撤销。"""
+        plan: dict[str, int] = {}
+
+        def create() -> list[int]:
+            plan.update(self.kernel.propose_plan(live.run_id, tasks))
+            return list(plan.values())
+
+        return await self._shielded(live, create, lambda made: plan)
+
+    async def _shielded(self, live: Live, create: Callable[[], list[int]], result: Callable) -> Any:
+        async def work() -> Any:
+            return result(await self._propose(live, create))
+
+        task = asyncio.create_task(work())
         self.proposals.add(task)
         task.add_done_callback(self.proposals.discard)
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # 没人等时免得报警
         return await asyncio.shield(task)
 
-    async def _propose(self, live: Live, fields: dict[str, Any]) -> int:
+    async def _propose(self, live: Live, create: Callable[[], list[int]]) -> list[int]:
         async with live.lock:
-            child = self.kernel.propose(live.run_id, **fields)
-            self.proposing.add(child)  # 确认之前不起草
+            children = create()
+            self.proposing.update(children)  # 确认之前不起草
             try:
                 cap = self.kernel.cap(live.task_id)
                 if not cap:
@@ -427,19 +445,20 @@ class Dispatcher:
                 if spent > cap:
                     raise ValueError(f"project 预算不够：前台已花 {spent / 1_000_000:.6f} 美元，"
                                      "请给子任务更少的预算")
-                return child
+                return children
             except BaseException:
-                try:
-                    self.kernel.withdraw(live.run_id, child)
-                except Conflict as e:
-                    log.warning("撤销子任务 %s 失败：%s", child, e)
+                for child in children:
+                    try:
+                        self.kernel.withdraw(live.run_id, child)
+                    except Conflict as e:
+                        log.warning("撤销子任务 %s 失败：%s", child, e)
                 try:
                     await self._set_cap(live)
                 except ServiceError as e:
                     log.warning("Run %s 恢复额度上限失败，稍后重试：%s", live.run_id, e)
                 raise
             finally:
-                self.proposing.discard(child)
+                self.proposing.difference_update(children)
 
     def _held(self, task: dict[str, Any]) -> bool:
         """子任务要等前台的上限降下来才能开始。"""
@@ -627,6 +646,10 @@ class Dispatcher:
     def waiting_for(self, task: dict[str, Any]) -> str:
         """给人看：这个任务现在在等什么。"""
         state, front = task["state"], task["profile"] == FRONT
+        if state == State.READY and (unmet := [n for n in task.get("needs", ()) if n["state"] != State.DONE]):
+            if failed := [str(n["task_id"]) for n in unmet if n["state"] == State.FAILED]:
+                return f"前置任务 {'、'.join(failed)} 失败，等你处理"
+            return f"等任务 {'、'.join(str(n['task_id']) for n in unmet)} 验收通过"
         if front and (state == State.WAITING
                       or state == State.READY and not self.kernel.pending(task["id"])):
             return "等你发消息"
@@ -665,7 +688,8 @@ class Dispatcher:
     async def _schedule(self) -> None:
         # 旧 Run 清理完（含停用 key）才开新的，迟到的停用误伤不到新 Run
         cleaning = self.stale | self.drafting | set(self.judging) | {live.task_id for live in self.lives.values()}
-        ready = [t for t in self.kernel.tasks() if t["state"] == State.READY]
+        ready = [t for t in self.kernel.tasks()
+                 if t["state"] == State.READY and all(n["state"] == State.DONE for n in t["needs"])]
         open_runs = {run["task_id"]: run["id"] for run in self.kernel.open_runs()}
         fresh = []
         for task in ready:
@@ -753,6 +777,13 @@ class Dispatcher:
                     await self._put_workspace(live, original)
                     if not self._alive(live):
                         return
+                if task["needs"]:
+                    step = "放入前置成果"
+                    async with self.handoff(task["id"]) as (merged, _):
+                        with open(merged, "rb") as f:
+                            await self._put_workspace(live, f)
+                    if not self._alive(live):
+                        return
                 step = "放入检查文件"
                 if files := task["contract"].get("check_files"):
                     chosen, live.check_dirs = await asyncio.to_thread(project.placeable, files, original)
@@ -799,6 +830,10 @@ class Dispatcher:
                            "checks": list(live.checks),
                            "sandbox": {"url": config.harness_sandbox_url, "id": live.sandbox_id,
                                        "token": live.sandbox_token}}
+                if task["needs"]:
+                    packet["needs"] = [{"alias": n["alias"], "dir": f"/workspace/inputs/{n['alias']}",
+                                        "goal": self.kernel.task(n["task_id"])["contract"]["goal"]
+                                        .strip().split("\n")[0]} for n in task["needs"]]
             started = await self.call(
                 "sandbox", "POST", "/v1/harnesses", timeout=config.create_timeout,
                 body={"run_id": live.name, "packet": packet, "max_lifetime_s": lifetime})
@@ -811,7 +846,19 @@ class Dispatcher:
         finally:
             self.wake.set()
 
-    async def _put_workspace(self, live: Live, data: bytes) -> None:
+    @contextlib.asynccontextmanager
+    async def handoff(self, task_id: int) -> AsyncIterator[tuple[Path, str]]:
+        """把前置成果合成一个临时的 tar，给出路径和 sha256，用完删掉。"""
+        root = self.config.home / "artifacts"
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=root, prefix=".tmp-needs-") as tmp:
+            path = Path(tmp) / "inputs.tar"
+            sha256 = await asyncio.to_thread(
+                self.artifacts.merge, self.kernel.handoff(task_id), path, MAX_PUT)
+            yield path, sha256
+
+    async def _put_workspace(self, live: Live, data: Any) -> None:
+        """data 是 tar 的内容或打开的文件。"""
         url = f"{self.config.sandbox_url.rstrip('/')}/v1/sandboxes/{live.sandbox_id}/files"
         try:
             async with self.session.put(

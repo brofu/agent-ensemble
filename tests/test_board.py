@@ -165,7 +165,7 @@ def test_old_database_is_upgraded(tmp_path, version):
     make_old(path, version)
     for _ in range(2):  # 升级后能再次打开
         k = Kernel(path)
-        assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert k.store.db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert not k.store.db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('questions', 'old_messages')"
                                       ).fetchall()
         k.store.close()

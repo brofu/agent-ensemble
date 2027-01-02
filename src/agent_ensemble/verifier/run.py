@@ -62,6 +62,13 @@ class Kernel:
             raise ServiceError("取到的原项目与记录不一致")
         return data
 
+    async def needs(self, sha256: str) -> bytes:
+        """前置成果，内核从原件合成。"""
+        found, data = await self._download("needs", MAX_PUT)
+        if found != sha256 or data is None:
+            raise ServiceError("取到的前置成果与记录不一致")
+        return data
+
     async def progress(self, **body: Any) -> None:
         """进度只为给人看和重试时接着做，发不出去不要紧。"""
         with contextlib.suppress(aiohttp.ClientError, TimeoutError):
@@ -94,12 +101,13 @@ async def _verify(p: dict, boxes: Boxes, kernel: Kernel) -> dict:
     """正式验收。做过的项和弄坏沙箱的次数随进度交给内核，换一个容器重试时接着算。"""
     done, broken = dict(p["done"]), dict(p["broken"])
     base_delay, max_delay = p["retry"]
+    needs = await kernel.needs(p["needs"]) if p.get("needs") else None
     for item in p["items"]:
         id = item["id"]
         while id not in done:
             try:
                 done[id] = await check(boxes, p["check_files"], item["command"], item["timeout"],
-                                       p["artifacts"], kernel.artifact)
+                                       p["artifacts"], kernel.artifact, needs=needs)
             except Unplaceable as e:
                 done[id] = False, {"command": item["command"], "note": str(e)}
             except Broke as e:

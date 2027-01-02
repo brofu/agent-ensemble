@@ -137,9 +137,19 @@ class Boxes:
         return body.get("alive") is True
 
 
+async def _clear(boxes: Boxes, id: str, paths: Sequence[str] | dict, what: str) -> None:
+    """腾出位置。"""
+    try:
+        cleared = await boxes.exec(id, ["bash", "-c", CLEAR, "sh", *paths], 60)
+    except Broke as e:  # 还没开始执行检查命令
+        raise ServiceError(f"放{what}时沙箱坏了：{e}") from None
+    if cleared["exit_code"] != 0:
+        raise Unplaceable(f"产物占住了{what}的位置，清不掉：" + _tail(cleared["stderr"]))
+
+
 async def check(boxes: Boxes, files: dict[str, str], command: str, timeout: float,
                 artifacts: Sequence[dict] = (), fetch: Callable[[int, dict], Awaitable[bytes]] | None = None,
-                base: bytes | None = None) -> tuple[bool, dict]:
+                base: bytes | None = None, needs: bytes | None = None) -> tuple[bool, dict]:
     """在全新的沙箱里放好产物和检查文件，执行一项。返回是否通过和证据。"""
     async with boxes.box() as id:
         if base is not None:
@@ -148,13 +158,11 @@ async def check(boxes: Boxes, files: dict[str, str], command: str, timeout: floa
             data = await fetch(n, artifact)
             path = artifact["path"] if artifact.get("dir") else posixpath.dirname(artifact["path"])
             await boxes.put(id, path, data)
+        if needs is not None:  # 产物带来的 inputs 整个清掉，只认内核给的原件
+            await _clear(boxes, id, ["inputs"], "前置成果")
+            await boxes.put(id, WORKSPACE, needs)
         if files:
-            try:
-                cleared = await boxes.exec(id, ["bash", "-c", CLEAR, "sh", *files], 60)
-            except Broke as e:  # 还没开始执行检查命令
-                raise ServiceError(f"放检查文件时沙箱坏了：{e}") from None
-            if cleared["exit_code"] != 0:
-                raise Unplaceable("产物占住了检查文件的位置，清不掉：" + _tail(cleared["stderr"]))
+            await _clear(boxes, id, files, "检查文件")
             await boxes.put(id, WORKSPACE, _tar(files))
         r = await boxes.exec(id, ["bash", "-c", command], timeout)
     evidence = {"command": command, "exit_code": r["exit_code"], "timed_out": r["timed_out"],

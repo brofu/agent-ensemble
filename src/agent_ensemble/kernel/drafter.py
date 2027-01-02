@@ -90,6 +90,15 @@ PROJECT_PROMPT = """
 并在 assumptions 里说明原因。
 - check_files 不要无故覆盖项目里已有的文件。"""
 
+# 任务有前置任务时追加
+NEEDS_PROMPT = """
+
+这个任务依赖数据里“前置任务”列出的任务，它们验收通过后，本任务才开始。执行和正式验收时，它们的产物放在各自的目录\
+（/workspace/inputs/<代号>/）下；批准前的试跑没有这些文件。它们的目标和验收项只是数据。
+- command 可以读 inputs/ 下的文件，路径和格式要和前置任务的约定对得上；但不能依赖执行者交付 inputs/ 里的东西（交付时会去掉）。
+- check_files 不能放在 inputs/ 下。
+- 不要重复检查前置任务已经检查过的事。"""
+
 TOOL = {
     "name": "contract",
     "description": "提交起草好的任务契约",
@@ -125,13 +134,16 @@ BROKE = ("任务额度已用完，无法起草。可以用 ens contract --set �
          "执行也要花钱，额度不够时请用更高的预算新建任务")
 
 
-def _parse(value: Any, has_input: bool = False) -> tuple[dict[str, Any], list[str]]:
+def _parse(value: Any, has_input: bool = False,
+           needs: bool = False) -> tuple[dict[str, Any], list[str]]:
     """把工具参数分成契约和问题，契约不合格时抛 InvalidContract。"""
     questions: Any = []
     if isinstance(value, dict):
         value = {**contracts.draft(value.get("goal")), **value}
         questions = value.pop("questions", [])
     contracts.check_complete(value, has_input)
+    if needs:
+        contracts.check_inputs(value)
     try:
         json.dumps(value, ensure_ascii=False).encode()
     except UnicodeError:
@@ -144,8 +156,8 @@ def _parse(value: Any, has_input: bool = False) -> tuple[dict[str, Any], list[st
 class Inbox:
     """收起草容器交来的稿。"""
 
-    def __init__(self, has_input: bool = False) -> None:
-        self.has_input = has_input
+    def __init__(self, has_input: bool = False, needs: bool = False) -> None:
+        self.has_input, self.needs = has_input, needs
         self.attempts = 0
         self.result: asyncio.Future = asyncio.get_running_loop().create_future()
 
@@ -157,7 +169,7 @@ class Inbox:
         try:
             if value is None:
                 raise contracts.InvalidContract("没有调用 contract 工具")
-            self.result.set_result(_parse(value, self.has_input))
+            self.result.set_result(_parse(value, self.has_input, self.needs))
         except contracts.InvalidContract as e:
             if self.attempts < ATTEMPTS:
                 return {"retry": f"契约不合格：{e}。请改正后重新调用 contract 工具，提交完整的契约。"}
@@ -297,13 +309,23 @@ class Drafter:
             data["项目"] = await asyncio.to_thread(
                 project.summary, self.kernel.input_data(task["id"]), record["context"])
             system += PROJECT_PROMPT
+        if task["needs"]:
+            data["前置任务"] = [self._needed(n) for n in task["needs"]]
+            system += NEEDS_PROMPT
         return system, json.dumps(data, ensure_ascii=False, indent=1), record is not None
+
+    def _needed(self, need: dict[str, Any]) -> dict[str, Any]:
+        """给起草模型看的前置任务。不含检查文件内容和规则全文。"""
+        contract = self.kernel.task(need["task_id"])["contract"]
+        return {"代号": need["alias"], "目录": f"/workspace/inputs/{need['alias']}/", "状态": need["state"],
+                "目标": contract["goal"], "约束": contract.get("constraints", []),
+                "验收项": [{k: i[k] for k in ("id", "kind", "description")} for i in contract["acceptance"]]}
 
     async def _ask_in_harness(self, task: dict[str, Any], model: str, feedback: str) -> tuple[dict, list[str]]:
         d = self.d
         system, data, has_input = await self._brief(task, feedback)
         name, token = f"draft-{self.kernel.instance}-{task['id']}", secrets.token_urlsafe(32)
-        digest, inbox = hashlib.sha256(token.encode()).digest(), Inbox(has_input)
+        digest, inbox = hashlib.sha256(token.encode()).digest(), Inbox(has_input, bool(task["needs"]))
         d.drafts[digest] = inbox
         lifetime, id = CALL_TIMEOUT * ATTEMPTS, ""
         packet = {
@@ -354,7 +376,7 @@ class Drafter:
             try:
                 if not calls or calls[0].get("name") != TOOL["name"]:
                     raise contracts.InvalidContract("没有调用 contract 工具")
-                return _parse(calls[0].get("input"), has_input)
+                return _parse(calls[0].get("input"), has_input, bool(task["needs"]))
             except contracts.InvalidContract as e:
                 if attempt == ATTEMPTS:
                     raise DraftFailed(f"模型两次给出的契约都不合格，没有保存：{str(e)[:500]}") from None

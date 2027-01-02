@@ -111,6 +111,14 @@ async def project(request: web.Request, verifier: Verifier, job: Job) -> web.Res
     return web.Response(body=job.base, content_type="application/x-tar")
 
 
+@routes.get(PREFIX + "needs")
+@verify_only
+async def needs(request: web.Request, verifier: Verifier, job: Job) -> web.StreamResponse:
+    if job.needs is None:
+        return error(404, "not_found", "这次验收没有前置成果")
+    return web.FileResponse(job.needs)
+
+
 @routes.post(PREFIX + "progress")
 @verify_only
 async def progress(request: web.Request, verifier: Verifier, job: Job) -> web.Response:

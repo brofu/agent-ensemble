@@ -238,7 +238,7 @@ def test_old_tasks_can_still_be_accepted(tmp_path, version):
 
     async def main():
         async with checked(tmp_path) as w:  # 启动时升级，没结束的 Run 结束后重做
-            assert w.kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert w.kernel.store.db.execute("PRAGMA user_version").fetchone()[0] == 9
             assert w.task(task)["check_env"] is None
             await w.state(task, State.DONE)
             await w.until(w.clean)

@@ -30,6 +30,7 @@ KERNEL = web.AppKey("kernel", Kernel)
 DRAFTER = web.AppKey("drafter", Drafter)
 USAGE = web.AppKey("usage", object)
 MAX_BODY = 8 << 20  # 契约里有 check_files
+MAX_PROBING = 2  # 整份批准时同时试跑的任务数
 
 
 def make_app(kernel: Kernel, token: str, dispatcher: Dispatcher | None = None,
@@ -180,8 +181,11 @@ async def assign_kinds(request: web.Request) -> web.Response:
 async def set_input(request: web.Request) -> web.Response:
     """流式收下项目的 tar，检查后存起来。context 参数是起草时要给模型看的文件。"""
     kernel, task_id = _target(request)
-    if kernel.task(task_id)["state"] != State.PROPOSED:
+    task = kernel.task(task_id)
+    if task["state"] != State.PROPOSED:
         raise Conflict(f"只有 {State.PROPOSED} 的任务能带入项目")
+    if task["needs"]:
+        raise Conflict("有前置任务的任务不能带入项目")
     context = request.query.getall("context", [])
     if len(context) > project.MAX_CONTEXT:
         raise ValueError(f"context 最多 {project.MAX_CONTEXT} 个")
@@ -296,7 +300,8 @@ def _project(request: web.Request, task_id: int) -> web.Response:
 
 
 def _summary(task: dict) -> dict:
-    keys = ("id", "profile", "state", "reason", "budget_micros", "spent_micros", "waiting_for")
+    keys = ("id", "profile", "state", "reason", "budget_micros", "spent_micros", "waiting_for",
+            "needs", "needed_by", "stale_contract", "contract", "contract_version")
     return {**{k: task[k] for k in keys}, "goal": task["contract"]["goal"]}
 
 
@@ -346,6 +351,44 @@ async def raise_budget(request: web.Request) -> web.Response:
     kernel, task_id = _chat(request)
     kernel.raise_budget(task_id, (await _body(request, {"budget_micros"}))["budget_micros"])
     return _project(request, task_id)
+
+
+@routes.post(PROJECT + "/approve")
+async def approve_plan(request: web.Request) -> web.Response:
+    """一次批准一批：逐个检查、试跑（最多 2 个并行），全部通过才批准。"""
+    kernel, root = _chat(request)
+    body = (await _body(request, {"tasks"}))["tasks"]
+    if not isinstance(body, dict) or not all(k.isascii() and k.isdigit() and len(k) <= 15 for k in body):
+        raise ValueError('tasks 须是 {"任务编号": 版本}')
+    versions = {int(k): v for k, v in body.items()}
+    found = kernel.approvable_plan(root, versions)
+    limit = asyncio.Semaphore(MAX_PROBING)
+
+    async def one(task_id: int) -> tuple[str, dict | None]:
+        async with limit:
+            contract, profile = found[task_id]
+            record = kernel.input(task_id)
+            try:
+                env = await _probe(request, contract, profile, kernel.input_data(task_id))
+            except (NotFound, Conflict, ValueError) as e:
+                raise type(e)(f"任务 {task_id}：{e}") from None
+            except ServiceError as e:
+                raise Conflict(f"任务 {task_id}：沙箱服务不可用（{e}），请稍后重试") from None
+            return record["sha256"] if record else "", env
+
+    jobs = {task_id: asyncio.create_task(one(task_id)) for task_id in found}
+    try:
+        await asyncio.gather(*jobs.values())
+    finally:  # 有一个不行，还在跑的试跑就不用跑了
+        for job in jobs.values():
+            job.cancel()
+        await asyncio.wait(jobs.values())
+        for job in jobs.values():
+            if not job.cancelled():
+                job.exception()  # 报第一个就够了，其余的取过免得 asyncio 报警
+    # 试跑期间契约、项目或状态变了，这里会拒绝
+    kernel.approve_plan(root, versions, {task_id: job.result() for task_id, job in jobs.items()})
+    return _project(request, root)
 
 
 @routes.post(PROJECT + "/close")

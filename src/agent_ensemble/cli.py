@@ -118,6 +118,15 @@ def line(t: dict[str, Any]) -> str:
             f"  尝试 {t['attempts_used']}/{t['max_attempts']}  {goal}")
 
 
+def needed(t: dict[str, Any]) -> str:
+    """前置任务一行，没有则为空。"""
+    if not t.get("needs"):
+        return ""
+    found = "，".join(f"T{n['task_id']}（{clean(n['alias'])}，{STATE_NAMES[n['state']]}）" for n in t["needs"])
+    stale = "\n    前置任务的标准在本任务起草后改过，可能对不上" if t.get("stale_contract") else ""
+    return f"\n    前置任务：{found}{stale}"
+
+
 def size(n: int) -> str:
     return f"{n} B" if n < 1024 else f"{n / 1024:.1f} KiB" if n < 1 << 20 else f"{n / (1 << 20):.1f} MiB"
 
@@ -258,7 +267,7 @@ def answered(q: dict[str, Any], state: str) -> str:
 
 
 def show(t: dict[str, Any]) -> None:
-    print(line(t))
+    print(line(t) + needed(t))
     if t.get("waiting_for"):
         print(f"  正在等：{t['waiting_for']}")
     print(f"  档位：主模型 {t['lead_tier']}，干活模型 {t['worker_tier']}")
@@ -305,6 +314,12 @@ def show(t: dict[str, Any]) -> None:
         elif e["kind"] == "reviewed":
             verdict = "通过" if all(e["data"]["results"].values()) else "不通过"
             what = f"人判定 Run {e['run_id']} {verdict}"
+        elif e["kind"] == "draft_failed":
+            what = f"契约起草失败：{clean(e['data']['error'])[:300]}"
+        elif e["kind"] == "redraft":
+            what = f"要求重新起草：{clean(e['data']['feedback'])[:200]}"
+        elif e["kind"] == "budget":
+            what = f"总预算改为 {money(e['data']['budget_micros'])}"
         elif e["kind"] == "released":
             what = f"释放 Run {e['run_id']}：{e['data']['detail'][:200]}"
         else:
@@ -506,7 +521,7 @@ def status(a: argparse.Namespace) -> None:
     if not tasks:
         return print("还没有任务。用 ens new 新建一个")
     for t in tasks:
-        print(line(t) + (f"\n    正在等：{t['waiting_for']}" if t.get("waiting_for") else ""))
+        print(line(t) + needed(t) + (f"\n    正在等：{t['waiting_for']}" if t.get("waiting_for") else ""))
 
 
 def answer(a: argparse.Namespace) -> None:
